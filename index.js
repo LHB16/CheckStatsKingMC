@@ -1380,7 +1380,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
     }
 
     // Danh sách lệnh hợp lệ
-    const allowedCommands = ['stats', 'order', 'bal', 'ah', 'online', 'ping', 'help', 'lb', 'donate', 'bounty', 'item', 'math', 'ai', 'chat'];
+    const allowedCommands = ['stats', 'order', 'bal', 'ah', 'amethyst', 'online', 'ping', 'help', 'lb', 'donate', 'bounty', 'item', 'math', 'ai', 'chat'];
     const adminCommands = ['help', 'status', 'workers', 'restart', 'mode', 'render', 'toggle', 'ai', 'tracker', 'theodoi', 'master', 'failover', 'wispbyte', 'bothost', 'bh'];
 
     // 2. Kiểm tra xem có phải lệnh game/người dùng hay không
@@ -1422,7 +1422,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       }
 
       const argStr = commandArgs.join(' ').trim();
-      const noArgRequiredCommands = ['ping', 'help', 'lb', 'donate', 'bounty'];
+      const noArgRequiredCommands = ['ping', 'help', 'lb', 'donate', 'bounty', 'amethyst'];
       if (!noArgRequiredCommands.includes(commandName) && !argStr) {
         const exampleSyntax = `?${commandName} BinhLH`;
         return message.channel.send(`${barrierEmoji} Lệnh \`${commandName}\` cần có tham số (tên người chơi hoặc vật phẩm). VD: \`${exampleSyntax}\` hoặc \`/${commandName}\``);

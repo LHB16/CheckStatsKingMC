@@ -83,6 +83,19 @@ function formatAhTextPage(items, itemQuery, pageIndex, pageSize = 9) {
     const line1 = `${itemEmoji} **#${stt} ${nameToShow}** | Giá: **${priceText}**`;
     const line2 = `   └─ Người bán: **${seller}** | Số lượng: \`${quantity}\``;
 
+    const extraParts = [];
+    if (item.toolEffect) {
+      extraParts.push(item.toolEffect);
+    }
+    if (item.toolDuration) {
+      extraParts.push(`ʜạɴ sử ᴅụɴɢ: **${item.toolDuration}**`);
+    }
+
+    if (extraParts.length > 0) {
+      const line3 = `   └─ ${extraParts.join(' | ')}`;
+      return `${line1}\n${line2}\n${line3}`;
+    }
+
     return `${line1}\n${line2}`;
   });
 
@@ -154,7 +167,18 @@ function formatOrderTextPage(orders, itemQuery, pageIndex, pageSize = 9) {
  * @param {Buffer|null} params.initialImageBuffer
  * @returns {string} sessionId
  */
-function createPaginationSession({ interaction, type, itemQuery, pages, displayMode, initialImageBuffers = null, initialImageBuffer = null }) {
+function createPaginationSession({
+  interaction,
+  type,
+  itemQuery,
+  pages,
+  displayMode,
+  pageSize = 9,
+  titlePrefix = null,
+  titleEmoji = null,
+  initialImageBuffers = null,
+  initialImageBuffer = null
+}) {
   // Sinh sessionId ngẫu nhiên không chứa dấu gạch dưới để tránh xung đột định dạng customId
   const sessionId = Date.now().toString(36) + Math.random().toString(36).substring(2, 8);
 
@@ -173,6 +197,9 @@ function createPaginationSession({ interaction, type, itemQuery, pages, displayM
     type,
     itemQuery,
     pages,
+    pageSize: pageSize || 9,
+    titlePrefix,
+    titleEmoji,
     totalPages: pages.length,
     currentPage: 1,
     displayMode,
@@ -267,8 +294,9 @@ async function handlePaginationButtons(interaction) {
   }, SESSION_TTL_MS);
 
   session.currentPage = newPage;
+  const pageSize = session.pageSize || 9;
   const pageItems = session.pages[newPage - 1] || [];
-  const startIndex = (newPage - 1) * 9 + 1;
+  const startIndex = (newPage - 1) * pageSize + 1;
 
   try {
     // 1. Chế độ render ảnh
@@ -277,14 +305,15 @@ async function handlePaginationButtons(interaction) {
 
       // Nếu trang chưa có trong cache -> Render theo yêu cầu (Lazy Render)
       if (!imageBuffer) {
-        const titlePrefix = session.type === 'ah' ? 'DANH SÁCH AH' : 'DANH SÁCH ORDER';
+        const titlePrefix = session.titlePrefix || (session.type === 'order' ? 'DANH SÁCH ORDER' : 'DANH SÁCH AH');
         const pageTitle = `${titlePrefix}: ${session.itemQuery} (TRANG ${newPage}/${session.totalPages})`;
+        const renderType = session.type === 'order' ? 'order' : 'ah';
         
         imageBuffer = await renderTableImage(
           pageTitle,
           session.itemQuery,
           pageItems,
-          session.type,
+          renderType,
           startIndex
         );
 
@@ -310,18 +339,18 @@ async function handlePaginationButtons(interaction) {
     }
 
     // 2. Chế độ văn bản (Text Mode)
-    const chestEmoji = getCustomEmoji('chest');
-    const titlePrefix = session.type === 'ah' ? 'Danh sách AH' : 'Danh sách Order';
+    const headerEmoji = session.titleEmoji || getCustomEmoji('chest');
+    const titlePrefix = session.titlePrefix || (session.type === 'order' ? 'Danh sách Order' : 'Danh sách AH');
 
     const embed = new EmbedBuilder()
-      .setTitle(`${chestEmoji} ${titlePrefix}: **${session.itemQuery}** (Trang ${newPage}/${session.totalPages})`)
+      .setTitle(`${headerEmoji} ${titlePrefix}: **${session.itemQuery}** (Trang ${newPage}/${session.totalPages})`)
       .setColor('#2b2d31')
       .setFooter({ text: 'CheckStatsKingMC • Thiết kế bởi BinhLH' })
       .setTimestamp();
 
-    const descText = session.type === 'ah'
-      ? formatAhTextPage(pageItems, session.itemQuery, newPage, 9)
-      : formatOrderTextPage(pageItems, session.itemQuery, newPage, 9);
+    const descText = session.type === 'order'
+      ? formatOrderTextPage(pageItems, session.itemQuery, newPage, pageSize)
+      : formatAhTextPage(pageItems, session.itemQuery, newPage, pageSize);
 
     embed.setDescription(descText);
 

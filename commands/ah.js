@@ -45,8 +45,10 @@ module.exports = {
         return await interaction.editReply({ embeds: [emptyEmbed] });
       }
 
-      // Chia nhỏ danh sách vật phẩm thành các trang 9 món (tối đa 5 trang)
-      const pages = chunkArray(items, 9);
+      // Tự động chia 5 món/trang nếu có công cụ Amethyst (hiển thị thêm dòng công dụng & hạn sử dụng), mặc định 9 món/trang
+      const hasAmethystTool = items.some(it => it && (it.toolEffect || it.toolDuration));
+      const pageSize = hasAmethystTool ? 5 : 9;
+      const pages = chunkArray(items, pageSize);
       const totalPages = pages.length;
       const page1Items = pages[0];
 
@@ -65,7 +67,8 @@ module.exports = {
               'DANH SÁCH AH',
               itemQuery,
               pages,
-              'ah'
+              'ah',
+              pageSize
             );
             if (imageBuffers && imageBuffers.length > 0) break;
           } catch (renderErr) {
@@ -91,6 +94,7 @@ module.exports = {
               type: 'ah',
               itemQuery,
               pages,
+              pageSize,
               displayMode: 'image',
               initialImageBuffers: imageBuffers
             });
@@ -115,16 +119,17 @@ module.exports = {
         .setFooter({ text: 'CheckStatsKingMC • Thiết kế bởi BinhLH' })
         .setTimestamp();
 
-      const descriptionText = formatAhTextPage(page1Items, itemQuery, 1, 9);
+      const descriptionText = formatAhTextPage(page1Items, itemQuery, 1, pageSize);
       embed.setDescription(descriptionText);
 
-      // Nếu có từ 2 trang trở lên, tạo session phân trang (20s TTL) và gắn nút
+      // Nếu có từ 2 trang trở lên, tạo session phân trang (5 phút TTL) và gắn nút
       if (totalPages > 1) {
         const sessionId = createPaginationSession({
           interaction,
           type: 'ah',
           itemQuery,
           pages,
+          pageSize,
           displayMode: 'text'
         });
 
