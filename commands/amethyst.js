@@ -77,7 +77,7 @@ module.exports = {
 
           const embed = new EmbedBuilder()
             .setImage('attachment://amethyst_table_p1.png')
-            .setColor('#a855f7')
+            .setColor('#2b2d31')
             .setFooter({ text: 'CheckStatsKingMC • Thiết kế bởi BinhLH' })
             .setTimestamp();
 
@@ -109,7 +109,7 @@ module.exports = {
 
       const embed = new EmbedBuilder()
         .setTitle(textTitle)
-        .setColor('#a855f7')
+        .setColor('#2b2d31')
         .setFooter({ text: 'CheckStatsKingMC • Thiết kế bởi BinhLH' })
         .setTimestamp();
 
