@@ -44,6 +44,116 @@ function normalizeSmallCaps(str) {
     .toLowerCase();
 }
 
+// Bảng lọc chính xác Minecraft Item ID dùng chung cho cả AH và Order
+function getExactItemIdFilter(query) {
+  const rawTarget = (query || '').toLowerCase().trim();
+  const normalizedTarget = normalizeSmallCaps(rawTarget).replace(/[\s_\-]+/g, '');
+  if (!normalizedTarget) return null;
+
+  const exactFilterMap = {
+    'bone': 'bone',
+    'xuong': 'bone',
+    'boneblock': 'bone_block',
+    'khoixuong': 'bone_block',
+    'kelp': 'kelp',
+    'taobe': 'kelp',
+    'driedkelp': 'dried_kelp',
+    'taobekho': 'dried_kelp',
+    'driedkelpblock': 'dried_kelp_block',
+    'khoitaobekho': 'dried_kelp_block'
+  };
+
+  return exactFilterMap[normalizedTarget] || null;
+}
+
+// Kiểm tra xem slot có trống hoặc chỉ là item trang trí/kính/barrier/air hay không
+function isEmptyOrDecorSlot(item) {
+  if (!item) return true;
+  const nameLower = (item.name || '').toLowerCase();
+  return !nameLower || nameLower === 'air' || nameLower.includes('pane') || nameLower === 'barrier';
+}
+
+// Trích xuất thông tin phân trang dạng "(1/4)" từ tiêu đề GUI
+function parseGuiPageInfo(rawTitle) {
+  const clean = cleanMinecraftText(parseMinecraftJSON(rawTitle || ''));
+  const match = clean.match(/\((\d+)\s*\/\s*(\d+)\)/);
+  if (!match) return null;
+  const current = parseInt(match[1], 10);
+  const total = parseInt(match[2], 10);
+  if (isNaN(current) || isNaN(total) || total <= 0) return null;
+  return { current, total };
+}
+
+// Tạo chữ ký nội dung trang GUI (tiêu đề + 45 ô đầu) để phát hiện khi trang không đổi
+function buildGuiPageSignature(win) {
+  if (!win || !win.slots) return '';
+  const title = cleanMinecraftText(parseMinecraftJSON(win.title || ''));
+  const maxSlots = Math.min(45, win.inventoryStart || 45);
+  const slotParts = [];
+  for (let i = 0; i < maxSlots; i++) {
+    const item = win.slots[i];
+    if (!item) continue;
+    const dn = cleanMinecraftText(parseMinecraftJSON(item.customName || item.displayName || ''));
+    slotParts.push(`${i}:${item.name}:${item.count || 1}:${dn}`);
+  }
+  return `${title}||${slotParts.join('|')}`;
+}
+
+// Bóc tách công dụng & hạn sử dụng của công cụ Amethyst dựa vào dòng mốc cố định "ʜạɴ sử ᴅụɴɢ:"
+function extractAmethystToolInfo(loreArray) {
+  if (!Array.isArray(loreArray) || loreArray.length === 0) {
+    return { toolEffect: null, toolDuration: null };
+  }
+
+  const cleanLines = loreArray
+    .map(line => cleanMinecraftText(line).trim())
+    .filter(Boolean);
+
+  const isAhMetaLine = (cleanLine) => {
+    const norm = normalizeSmallCaps(cleanLine);
+    const lower = cleanLine.toLowerCase();
+    return (
+      norm.includes('gia:') || lower.includes('giá:') ||
+      norm.includes('nguoi ban') || lower.includes('người bán') ||
+      norm.includes('het han') || lower.includes('hết hạn') ||
+      norm.includes('so luong') || lower.includes('số lượng') ||
+      norm.includes('bam vao de') || lower.includes('bấm vào để')
+    );
+  };
+
+  for (let idx = 0; idx < cleanLines.length; idx++) {
+    const line = cleanLines[idx];
+    const normLine = normalizeSmallCaps(line);
+
+    if (normLine.includes('han su dung')) {
+      let toolEffect = null;
+      let toolDuration = null;
+
+      // Dòng ngay phía trên mốc "ʜạɴ sử ᴅụɴɢ:" là công dụng
+      if (idx > 0 && !isAhMetaLine(cleanLines[idx - 1])) {
+        toolEffect = cleanLines[idx - 1];
+      }
+
+      // Kiểm tra xem thời gian có nằm cùng dòng sau dấu ":" không
+      if (line.includes(':')) {
+        const afterColon = line.split(':').slice(1).join(':').trim();
+        if (afterColon) {
+          toolDuration = afterColon;
+        }
+      }
+
+      // Nếu không có sau dấu ":", lấy dòng ngay phía dưới mốc "ʜạɴ sử ᴅụɴɢ:"
+      if (!toolDuration && idx + 1 < cleanLines.length && !isAhMetaLine(cleanLines[idx + 1])) {
+        toolDuration = cleanLines[idx + 1];
+      }
+
+      return { toolEffect, toolDuration };
+    }
+  }
+
+  return { toolEffect: null, toolDuration: null };
+}
+
 // Helper gen chuỗi ngẫu nhiên 10 ký tự (chữ hoa, chữ thường, số)
 function generateRandomUsername(length = 10) {
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -300,8 +410,9 @@ class PersistentBot extends EventEmitter {
     this.statsPromiseReject = null;
     this.statsTimeout = null;
     this.targetPlayer = null;
-    this.currentAction = null; // 'stats' | 'bal' | 'order'
+    this.currentAction = null; // 'stats' | 'bal' | 'order' | 'ah'
     this.isProcessingOrder = false;
+    this.isProcessingAh = false;
     this.isIpLimited = false;
     this.isMaintenanceKick = false;
 
@@ -351,6 +462,8 @@ class PersistentBot extends EventEmitter {
       version: '1.20.1',
       viewDistance: 'tiny', // Tối ưu Wispbyte: Giảm tải nén/giải nén chunk & entities từ KingMC
       physicsEnabled: true, // Mặc định BẬT vật lý khi ở sảnh để tiếp đất & chọn menu ổn định
+      hideErrors: true, // Ẩn lỗi chunk & packet không tương thích để tránh tràn console
+      logErrors: false, // Tắt tự động dump stack trace lỗi từ Mineflayer, để bot tự kiểm soát log
       plugins: {
         particle: false,
         sound: false,
@@ -384,7 +497,15 @@ class PersistentBot extends EventEmitter {
           console.log(`[MC-Bot] 🔌 TCP Socket đã kết nối thành công tới ${host}:${this.port}! Đang gửi packet bắt tay (handshake)...`);
         });
         this.bot._client.on('error', (err) => {
-          console.error(`[MC-Bot] ❌ TCP Socket gặp lỗi [${host}:${this.port}]: ${err.message}`);
+          const msg = err && err.message ? err.message : String(err);
+          if (
+            msg.includes('bounds of the managed data') ||
+            msg.includes('Attempted to read beyond') ||
+            msg.includes('chunk failed to load')
+          ) {
+            return;
+          }
+          console.error(`[MC-Bot] ❌ TCP Socket gặp lỗi [${host}:${this.port}]: ${msg}`);
         });
         this.bot._client.on('close', (hadError) => {
           console.log(`[MC-Bot] 🔌 TCP Socket đã đóng ${hadError ? '(do gặp lỗi)' : '(bình thường)'}.`);
@@ -424,7 +545,20 @@ class PersistentBot extends EventEmitter {
 
   registerEvents() {
     this.bot.on('error', (err) => {
-      console.error(`[MC-Bot] Lỗi kết nối: ${err.message}`);
+      const msg = err && err.message ? err.message : String(err);
+
+      // Bỏ qua hoặc cảnh báo ngắn gọn các lỗi không tương thích packet chunk/palette/buffer từ KingMC
+      if (
+        msg.includes('bounds of the managed data') ||
+        msg.includes('Attempted to read beyond') ||
+        msg.includes('chunk failed to load') ||
+        msg.includes('Partial packet')
+      ) {
+        console.warn(`[MC-Bot] ⚠️ Đã bỏ qua chunk packet không tương thích từ KingMC: ${msg}`);
+        return;
+      }
+
+      console.error(`[MC-Bot] Lỗi kết nối: ${msg}`);
     });
 
     this.bot.on('kicked', (reason) => {
@@ -828,139 +962,7 @@ class PersistentBot extends EventEmitter {
       }
 
       if (this.currentAction === 'ah') {
-        if (this.onAhMessageListener && this.bot) {
-          this.bot.removeListener('messagestr', this.onAhMessageListener);
-          this.onAhMessageListener = null;
-        }
-
-        // Trích xuất vật phẩm đấu giá từ GUI 6x9 (Chỉ quét 45 ô đầu: hàng 1 đến 5, bỏ qua hàng 6 chức năng)
-        const scanAh = () => {
-          const items = [];
-          const maxAhSlots = Math.min(45, window.inventoryStart || 45);
-
-          for (let i = 0; i < maxAhSlots; i++) {
-            const item = window.slots[i];
-            if (!item) continue;
-
-            // Bỏ qua item trang trí/kính/barrier/air trước khi parse displayName và Lore
-            const nameLower = (item.name || '').toLowerCase();
-            if (nameLower.includes('pane') || nameLower === 'air' || nameLower === 'barrier') continue;
-
-            let displayName = item.displayName || '';
-            if (item.customName) displayName = item.customName;
-            displayName = parseMinecraftJSON(displayName);
-
-            let loreArray = [];
-            if (item.customLore) {
-              loreArray = item.customLore.map(l => parseMinecraftJSON(l));
-            } else {
-              loreArray = extractLoreFromNbt(item.nbt);
-            }
-
-            if (loreArray.length === 0) continue;
-
-            let price = '';
-            let seller = '';
-            let expiration = '';
-            let quantity = '';
-
-            for (const line of loreArray) {
-              const cleanLine = cleanMinecraftText(line).trim();
-              const lowerLine = cleanLine.toLowerCase();
-              const normLine = normalizeSmallCaps(cleanLine);
-
-              // Trích xuất Số lượng nếu có trong lore
-              if (!quantity) {
-                if (
-                  lowerLine.includes('số lượng') ||
-                  lowerLine.includes('so luong') ||
-                  lowerLine.includes('sl:') ||
-                  normLine.includes('so luong') ||
-                  normLine.includes('sl:')
-                ) {
-                  if (cleanLine.includes(':')) {
-                    quantity = cleanLine.split(':').slice(1).join(':').trim();
-                  } else {
-                    quantity = cleanLine.replace(/^.*?(?:số\s*lượng|so\s*luong|sl)\s*/iu, '').trim();
-                  }
-                }
-              }
-
-              // Trích xuất Giá mỗi item (Ví dụ: giá: $ 638M)
-              if (!price) {
-                if (lowerLine.includes('giá') || lowerLine.includes('gia') || lowerLine.includes('$') || normLine.includes('gia')) {
-                  if (cleanLine.includes(':')) {
-                    price = cleanLine.split(':').slice(1).join(':').trim();
-                  } else if (cleanLine.includes('$')) {
-                    const dollarIndex = cleanLine.indexOf('$');
-                    price = cleanLine.substring(dollarIndex).trim();
-                  }
-                }
-              }
-
-              // Trích xuất Người bán (Ví dụ: người bán: KhoaCoCaiNjt)
-              if (!seller) {
-                if (lowerLine.includes('người bán') || lowerLine.includes('nguoi ban') || lowerLine.includes('seller') || normLine.includes('nguoi ban')) {
-                  if (cleanLine.includes(':')) {
-                    seller = cleanLine.split(':').slice(1).join(':').trim();
-                  }
-                }
-              }
-
-              // Trích xuất Thời gian hết hạn (Ví dụ: hết hạn vào: 2 ngày)
-              if (!expiration) {
-                if (lowerLine.includes('hết hạn') || lowerLine.includes('het han') || lowerLine.includes('expire') || normLine.includes('het han')) {
-                  if (cleanLine.includes(':')) {
-                    expiration = cleanLine.split(':').slice(1).join(':').trim();
-                  }
-                }
-              }
-            }
-
-            if (!quantity && item.count) {
-              quantity = String(item.count);
-            }
-
-            items.push({
-              slot: i,
-              itemName: item.name,
-              displayName: displayName,
-              quantity: quantity || '1',
-              price: price || 'N/A',
-              seller: seller || 'Ẩn danh',
-              expiration: expiration || null,
-              lore: loreArray
-            });
-          }
-          return items;
-        };
-
-        const finishAh = (ahItems) => {
-          if (this.statsPromiseResolve) {
-            this.statsPromiseResolve({
-              success: true,
-              serverUsed: `${this.hosts[this.currentHostIndex]}:${this.port}`,
-              title: title,
-              items: ahItems
-            });
-
-            if (this.bot && this.isBotOnline) {
-              try { this.bot.closeWindow(window); } catch(e) {}
-            }
-            this.cleanupStatsState();
-          }
-        };
-
-        const initialItems = scanAh();
-        if (initialItems.length > 0) {
-          finishAh(initialItems);
-        } else {
-          // Nếu packet window_items tới trễ, đợi 250ms để nạp slot rồi quét lại
-          setTimeout(() => {
-            const retryItems = scanAh();
-            finishAh(retryItems);
-          }, 250);
-        }
+        this.handleAhWindow(window);
         return;
       }
 
@@ -1324,41 +1326,289 @@ class PersistentBot extends EventEmitter {
     });
   }
 
+  /**
+   * Bộ duyệt trang GUI dùng chung cho AH và Order:
+   * 1. Nếu slot 0 trống (sau khi chờ nạp slot nếu packet tới trễ) -> trả về mảng rỗng.
+   * 2. Nếu slot 0 có đồ nhưng chưa đủ 18 item hợp lệ (trang 1 không có item hợp lệ, hoặc đang dùng bộ lọc và chưa đủ 18 item)
+   *    -> nhấn slot 53 để chuyển trang, dò tiếp cho tới khi đủ >= 18 item hoặc đã nhấn slot 53 tối đa 3 lần.
+   */
+  async scanPaginatedGui(initialWindow, { actionLabel, exactIdFilter, scanPage }) {
+    const TARGET_MIN_ITEMS = 18;
+    const MAX_NEXT_PAGE_CLICKS = 3;
+    const NEXT_PAGE_SLOT = 53;
+
+    let activeWin = initialWindow;
+
+    // Nếu packet window_items tới trễ khiến slot 0 chưa kịp nạp, chờ tối đa 400ms
+    if (isEmptyOrDecorSlot(activeWin?.slots?.[0])) {
+      await waitForGuiUpdate(this.bot, 400);
+      if (this.bot && this.bot.currentWindow) {
+        activeWin = this.bot.currentWindow;
+      }
+    }
+
+    // Quy tắc 1: Không có đồ ở slot 0 trên GUI -> trả kết quả không tìm thấy
+    if (!activeWin || !activeWin.slots || isEmptyOrDecorSlot(activeWin.slots[0])) {
+      console.log(`[MC-Bot] ℹ️ [${actionLabel}] Slot 0 trống trên GUI -> trả kết quả không tìm thấy.`);
+      return { items: [], finalWindow: activeWin };
+    }
+
+    const collected = [];
+    const firstPageItems = scanPage(activeWin, 1);
+    collected.push(...firstPageItems);
+
+    let clicks = 0;
+    let prevSignature = buildGuiPageSignature(activeWin);
+
+    const shouldContinuePaging = () => {
+      if (clicks >= MAX_NEXT_PAGE_CLICKS) return false;
+      if (collected.length >= TARGET_MIN_ITEMS) return false;
+      if (!activeWin || !activeWin.slots) return false;
+      if (isEmptyOrDecorSlot(activeWin.slots[0])) return false;
+
+      // Nếu tiêu đề có thông tin trang (cur/total) và đã ở trang cuối -> dừng sớm
+      const pageInfo = parseGuiPageInfo(activeWin.title);
+      if (pageInfo && pageInfo.current >= pageInfo.total) return false;
+
+      // Nếu trang 1 đã có item hợp lệ và KHÔNG bật bộ lọc đặc biệt -> không cần lật thêm trang
+      if (clicks === 0 && collected.length > 0 && !exactIdFilter) return false;
+
+      // Kiểm tra nút chuyển trang ở slot 53 có tồn tại không
+      const nextBtn = activeWin.slots[NEXT_PAGE_SLOT];
+      if (isEmptyOrDecorSlot(nextBtn)) return false;
+
+      return true;
+    };
+
+    // Quy tắc 2: Nhấn slot 53 để chuyển trang và tiếp tục dò cho tới khi đủ 18 item hoặc nhấn tối đa 3 lần
+    while (shouldContinuePaging()) {
+      if (!this.bot || !this.isBotOnline || !this.statsPromiseResolve) break;
+
+      clicks++;
+      console.log(`[MC-Bot] ➡️ [${actionLabel}] Hiện có ${collected.length}/${TARGET_MIN_ITEMS} item hợp lệ, nhấn slot ${NEXT_PAGE_SLOT} lần ${clicks}/${MAX_NEXT_PAGE_CLICKS}...`);
+
+      const updatePromise = waitForGuiUpdate(this.bot, 1800);
+      try {
+        const clickRes = this.bot.clickWindow(NEXT_PAGE_SLOT, 0, 0);
+        if (clickRes && typeof clickRes.catch === 'function') {
+          clickRes.catch(() => {});
+        }
+      } catch (clickErr) {
+        console.warn(`[MC-Bot] ⚠️ [${actionLabel}] Lỗi khi nhấn slot ${NEXT_PAGE_SLOT}: ${clickErr.message}`);
+        break;
+      }
+
+      await updatePromise;
+      let nextWin = this.bot.currentWindow;
+      if (!nextWin || !nextWin.slots) {
+        console.log(`[MC-Bot] ℹ️ [${actionLabel}] GUI đã đóng sau khi nhấn slot ${NEXT_PAGE_SLOT}.`);
+        break;
+      }
+
+      // Dự phòng nếu packet slot trang mới vừa kịp tới sau windowOpen
+      if (isEmptyOrDecorSlot(nextWin.slots[0])) {
+        await new Promise(r => setTimeout(r, 200));
+        if (this.bot && this.bot.currentWindow) {
+          nextWin = this.bot.currentWindow;
+        }
+      }
+
+      activeWin = nextWin;
+      if (!activeWin || !activeWin.slots || isEmptyOrDecorSlot(activeWin.slots[0])) {
+        console.log(`[MC-Bot] ℹ️ [${actionLabel}] Slot 0 trống ở trang sau (lần nhấn ${clicks}), dừng dò.`);
+        break;
+      }
+
+      const newSignature = buildGuiPageSignature(activeWin);
+      if (newSignature && newSignature === prevSignature) {
+        console.log(`[MC-Bot] ℹ️ [${actionLabel}] Nội dung GUI không đổi sau khi nhấn slot ${NEXT_PAGE_SLOT} (đã ở trang cuối), dừng dò.`);
+        break;
+      }
+      prevSignature = newSignature;
+
+      const pageItems = scanPage(activeWin, clicks + 1);
+      collected.push(...pageItems);
+      console.log(`[MC-Bot] 📄 [${actionLabel}] Trang ${clicks + 1}: tìm thấy ${pageItems.length} item hợp lệ (tổng: ${collected.length}).`);
+    }
+
+    return { items: collected, finalWindow: activeWin };
+  }
+
+  async handleAhWindow(initialWindow) {
+    if (this.isProcessingAh) return;
+    this.isProcessingAh = true;
+
+    if (this.onAhMessageListener && this.bot) {
+      this.bot.removeListener('messagestr', this.onAhMessageListener);
+      this.onAhMessageListener = null;
+    }
+
+    try {
+      const exactIdFilter = getExactItemIdFilter(this.targetPlayer);
+
+      const scanAhPage = (win, pageNum) => {
+        const items = [];
+        if (!win || !win.slots) return items;
+        const maxAhSlots = Math.min(45, win.inventoryStart || 45);
+
+        for (let i = 0; i < maxAhSlots; i++) {
+          const item = win.slots[i];
+          if (isEmptyOrDecorSlot(item)) continue;
+
+          const nameLower = (item.name || '').toLowerCase();
+
+          // Lọc chính xác theo Minecraft Item ID (bone, bone_block, kelp, dried_kelp, dried_kelp_block)
+          if (exactIdFilter && nameLower !== exactIdFilter) continue;
+
+          let displayName = item.displayName || '';
+          if (item.customName) displayName = item.customName;
+          displayName = parseMinecraftJSON(displayName);
+
+          let loreArray = [];
+          if (item.customLore) {
+            loreArray = item.customLore.map(l => parseMinecraftJSON(l));
+          } else {
+            loreArray = extractLoreFromNbt(item.nbt);
+          }
+
+          if (loreArray.length === 0) continue;
+
+          let price = '';
+          let seller = '';
+          let expiration = '';
+          let quantity = '';
+
+          for (const line of loreArray) {
+            const cleanLine = cleanMinecraftText(line).trim();
+            const lowerLine = cleanLine.toLowerCase();
+            const normLine = normalizeSmallCaps(cleanLine);
+
+            // Trích xuất Số lượng nếu có trong lore
+            if (!quantity) {
+              if (
+                lowerLine.includes('số lượng') ||
+                lowerLine.includes('so luong') ||
+                lowerLine.includes('sl:') ||
+                normLine.includes('so luong') ||
+                normLine.includes('sl:')
+              ) {
+                if (cleanLine.includes(':')) {
+                  quantity = cleanLine.split(':').slice(1).join(':').trim();
+                } else {
+                  quantity = cleanLine.replace(/^.*?(?:số\s*lượng|so\s*luong|sl)\s*/iu, '').trim();
+                }
+              }
+            }
+
+            // Trích xuất Giá mỗi item (Ví dụ: giá: $ 638M)
+            if (!price) {
+              if (lowerLine.includes('giá') || lowerLine.includes('gia') || lowerLine.includes('$') || normLine.includes('gia')) {
+                if (cleanLine.includes(':')) {
+                  price = cleanLine.split(':').slice(1).join(':').trim();
+                } else if (cleanLine.includes('$')) {
+                  const dollarIndex = cleanLine.indexOf('$');
+                  price = cleanLine.substring(dollarIndex).trim();
+                }
+              }
+            }
+
+            // Trích xuất Người bán (Ví dụ: người bán: KhoaCoCaiNjt)
+            if (!seller) {
+              if (lowerLine.includes('người bán') || lowerLine.includes('nguoi ban') || lowerLine.includes('seller') || normLine.includes('nguoi ban')) {
+                if (cleanLine.includes(':')) {
+                  seller = cleanLine.split(':').slice(1).join(':').trim();
+                }
+              }
+            }
+
+            // Trích xuất Thời gian hết hạn đấu giá (Ví dụ: hết hạn vào: 2 ngày)
+            if (!expiration) {
+              if (lowerLine.includes('hết hạn') || lowerLine.includes('het han') || lowerLine.includes('expire') || normLine.includes('het han')) {
+                if (cleanLine.includes(':')) {
+                  expiration = cleanLine.split(':').slice(1).join(':').trim();
+                }
+              }
+            }
+          }
+
+          // Trích xuất công dụng và hạn sử dụng công cụ Amethyst (nếu có mốc "ʜạɴ sử ᴅụɴɢ:")
+          const { toolEffect, toolDuration } = extractAmethystToolInfo(loreArray);
+
+          if (!quantity && item.count) {
+            quantity = String(item.count);
+          }
+
+          items.push({
+            slot: i,
+            page: pageNum,
+            itemName: item.name,
+            displayName: displayName,
+            quantity: quantity || '1',
+            price: price || 'N/A',
+            seller: seller || 'Ẩn danh',
+            expiration: expiration || null,
+            toolEffect: toolEffect || null,
+            toolDuration: toolDuration || null,
+            lore: loreArray
+          });
+        }
+        return items;
+      };
+
+      const { items: ahItems, finalWindow } = await this.scanPaginatedGui(initialWindow, {
+        actionLabel: 'AH',
+        exactIdFilter,
+        scanPage: scanAhPage
+      });
+
+      const winToClose = finalWindow || initialWindow;
+      const finalTitle = parseMinecraftJSON((winToClose && winToClose.title) || initialWindow.title || '');
+
+      if (this.statsPromiseResolve) {
+        this.statsPromiseResolve({
+          success: true,
+          serverUsed: `${this.hosts[this.currentHostIndex]}:${this.port}`,
+          title: finalTitle,
+          items: ahItems
+        });
+
+        if (this.bot && this.isBotOnline && winToClose) {
+          try {
+            this.bot.closeWindow(winToClose);
+          } catch (e) {}
+        }
+        this.cleanupStatsState();
+      }
+    } catch (err) {
+      console.error(`[MC-Bot] Lỗi trong quá trình quét AH:`, err);
+      if (this.statsPromiseReject) {
+        this.statsPromiseReject(err);
+      }
+      this.cleanupStatsState();
+    }
+  }
+
   async handleOrderWindow(initialWindow) {
     if (this.isProcessingOrder) return;
     this.isProcessingOrder = true;
 
     try {
-      const rawTarget = (this.targetPlayer || '').toLowerCase().trim();
-      const normalizedTarget = normalizeSmallCaps(rawTarget).replace(/[\s_\-]+/g, '');
+      const exactIdFilter = getExactItemIdFilter(this.targetPlayer);
 
-      // Xác định chế độ lọc ID đặc biệt
-      const isBoneQuery = (normalizedTarget === 'bone' || normalizedTarget === 'xuong');
-      const isBoneBlockQuery = (normalizedTarget === 'boneblock' || normalizedTarget === 'khoixuong');
-
-      const orders = [];
-      const MAX_PAGES = 10;
-      let currentPage = 1;
-
-      // Hàm quét các slot từ 0 đến 44 của một GUI
-      const scanWindow = (win) => {
-        if (!win || !win.slots) return;
+      // Hàm quét các slot từ 0 đến 44 của một GUI Order
+      const scanOrderPage = (win, pageNum) => {
+        const pageOrders = [];
+        if (!win || !win.slots) return pageOrders;
         const maxOrderSlots = Math.min(45, win.inventoryStart || 45);
 
         for (let i = 0; i < maxOrderSlots; i++) {
           const item = win.slots[i];
-          if (!item) continue;
+          if (isEmptyOrDecorSlot(item)) continue;
 
-          // Bỏ qua item trang trí/kính/barrier/air trước khi parse displayName và Lore
           const nameLower = (item.name || '').toLowerCase();
-          if (nameLower.includes('pane') || nameLower === 'air' || nameLower === 'barrier') continue;
 
-          // Lọc chính xác item ID cho bone và bone_block
-          if (isBoneQuery) {
-            if (nameLower !== 'bone') continue;
-          } else if (isBoneBlockQuery) {
-            if (nameLower !== 'bone_block') continue;
-          }
+          // Lọc chính xác theo Minecraft Item ID (bone, bone_block, kelp, dried_kelp, dried_kelp_block)
+          if (exactIdFilter && nameLower !== exactIdFilter) continue;
 
           let displayName = item.displayName || '';
           if (item.customName) displayName = item.customName;
@@ -1456,9 +1706,9 @@ class PersistentBot extends EventEmitter {
             }
           }
 
-          orders.push({
+          pageOrders.push({
             slot: i,
-            page: 1,
+            page: pageNum,
             itemName: item.name,
             displayName: displayName,
             buyer: buyer || 'Ẩn danh',
@@ -1469,40 +1719,32 @@ class PersistentBot extends EventEmitter {
             lore: loreArray
           });
         }
+        return pageOrders;
       };
 
-      // Quét toàn bộ 45 ô đầu tiên (5 hàng x 9 slot, bỏ qua hàng 6 chức năng)
-      scanWindow(initialWindow);
+      const { items: orders, finalWindow } = await this.scanPaginatedGui(initialWindow, {
+        actionLabel: 'Order',
+        exactIdFilter,
+        scanPage: scanOrderPage
+      });
 
-      const finishOrder = () => {
-        const finalTitle = parseMinecraftJSON(initialWindow.title || '');
+      const winToClose = finalWindow || initialWindow;
+      const finalTitle = parseMinecraftJSON((winToClose && winToClose.title) || initialWindow.title || '');
 
-        if (this.statsPromiseResolve) {
-          this.statsPromiseResolve({
-            success: true,
-            serverUsed: `${this.hosts[this.currentHostIndex]}:${this.port}`,
-            title: finalTitle,
-            orders: orders
-          });
+      if (this.statsPromiseResolve) {
+        this.statsPromiseResolve({
+          success: true,
+          serverUsed: `${this.hosts[this.currentHostIndex]}:${this.port}`,
+          title: finalTitle,
+          orders: orders
+        });
 
-          if (this.bot && this.isBotOnline) {
-            try {
-              this.bot.closeWindow(initialWindow);
-            } catch (e) {}
-          }
-          this.cleanupStatsState();
+        if (this.bot && this.isBotOnline && winToClose) {
+          try {
+            this.bot.closeWindow(winToClose);
+          } catch (e) {}
         }
-      };
-
-      if (orders.length > 0) {
-        finishOrder();
-      } else {
-        // Nếu packet window_items tới trễ, đợi 250ms để nạp slot rồi quét lại
-        setTimeout(() => {
-          orders.length = 0;
-          scanWindow(initialWindow);
-          finishOrder();
-        }, 250);
+        this.cleanupStatsState();
       }
     } catch (err) {
       console.error(`[MC-Bot] Lỗi trong quá trình quét Order:`, err);
@@ -2067,6 +2309,7 @@ class PersistentBot extends EventEmitter {
     this.targetPlayer = null;
     this.currentAction = null;
     this.isProcessingOrder = false;
+    this.isProcessingAh = false;
     this.statsPromiseResolve = null;
     this.statsPromiseReject = null;
     if (this.onOnlineMessageListener && this.bot) {
@@ -2087,5 +2330,15 @@ class PersistentBot extends EventEmitter {
     }
   }
 }
+
+PersistentBot._helpers = {
+  cleanMinecraftText,
+  normalizeSmallCaps,
+  getExactItemIdFilter,
+  isEmptyOrDecorSlot,
+  parseGuiPageInfo,
+  buildGuiPageSignature,
+  extractAmethystToolInfo
+};
 
 module.exports = PersistentBot;

@@ -12,12 +12,24 @@ const path = require('path');
 const os = require('os');
 const http = require('http');
 
-// Tự động khôi phục file data/bedrock/common/features.json nếu bị thiếu (tránh crash MODULE_NOT_FOUND trong supportsFeature.js)
+// Tự động khôi phục các file data/bedrock/common/*.json nếu bị thiếu do dọn dẹp/cache hỏng
+// minecraft-data bắt buộc phải nạp features.json, protocolVersions.json, versions.json, legacy.json
 try {
-  const bedrockFeaturesPath = path.join(__dirname, 'node_modules', 'minecraft-data', 'minecraft-data', 'data', 'bedrock', 'common', 'features.json');
-  if (!fs.existsSync(bedrockFeaturesPath)) {
-    fs.mkdirSync(path.dirname(bedrockFeaturesPath), { recursive: true });
-    fs.writeFileSync(bedrockFeaturesPath, '[]', 'utf8');
+  const bedrockCommonDir = path.join(__dirname, 'node_modules', 'minecraft-data', 'minecraft-data', 'data', 'bedrock', 'common');
+  if (!fs.existsSync(bedrockCommonDir)) {
+    fs.mkdirSync(bedrockCommonDir, { recursive: true });
+  }
+  const requiredBedrockFiles = {
+    'features.json': '[]',
+    'protocolVersions.json': '[]',
+    'versions.json': '[]',
+    'legacy.json': '{}'
+  };
+  for (const [filename, defaultContent] of Object.entries(requiredBedrockFiles)) {
+    const filePath = path.join(bedrockCommonDir, filename);
+    if (!fs.existsSync(filePath)) {
+      fs.writeFileSync(filePath, defaultContent, 'utf8');
+    }
   }
 } catch (e) {}
 
@@ -1368,7 +1380,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
     }
 
     // Danh sách lệnh hợp lệ
-    const allowedCommands = ['stats', 'order', 'bal', 'ah', 'online', 'ping', 'help', 'lb', 'donate', 'bounty', 'item', 'math', 'ai', 'chat'];
+    const allowedCommands = ['stats', 'order', 'bal', 'ah', 'amethyst', 'online', 'ping', 'help', 'lb', 'donate', 'bounty', 'item', 'math', 'ai', 'chat'];
     const adminCommands = ['help', 'status', 'workers', 'restart', 'mode', 'render', 'toggle', 'ai', 'tracker', 'theodoi', 'master', 'failover', 'wispbyte', 'bothost', 'bh'];
 
     // 2. Kiểm tra xem có phải lệnh game/người dùng hay không
@@ -1410,7 +1422,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       }
 
       const argStr = commandArgs.join(' ').trim();
-      const noArgRequiredCommands = ['ping', 'help', 'lb', 'donate', 'bounty'];
+      const noArgRequiredCommands = ['ping', 'help', 'lb', 'donate', 'bounty', 'amethyst'];
       if (!noArgRequiredCommands.includes(commandName) && !argStr) {
         const exampleSyntax = `?${commandName} BinhLH`;
         return message.channel.send(`${barrierEmoji} Lệnh \`${commandName}\` cần có tham số (tên người chơi hoặc vật phẩm). VD: \`${exampleSyntax}\` hoặc \`/${commandName}\``);

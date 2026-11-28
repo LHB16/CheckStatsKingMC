@@ -48,6 +48,8 @@ module.exports = {
             `  └ *Tra cứu thông tin vật phẩm Minecraft (Anh - Việt, ID, Emoji Discord).*\n` +
             `• \`/ah [tên]\` (hoặc \`?ah [tên]\`)\n` +
             `  └ *Tra cứu vật phẩm đang rao bán trên Chợ Đen (AH).*\n` +
+            `• \`/amethyst\` (hoặc \`?amethyst\`)\n` +
+            `  └ *Tra cứu công cụ ᴀᴍᴇᴛʜʏsᴛ (kèm công dụng & hạn sử dụng) trên Chợ Đấu Giá (AH).*\n` +
             `• \`/order [tên]\` (hoặc \`?order [tên]\`)\n` +
             `  └ *Tra cứu các đơn đặt hàng thị trường.*`,
           inline: false

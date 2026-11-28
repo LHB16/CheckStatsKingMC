@@ -530,8 +530,18 @@ function generateTableRowsHtml(items, itemQuery, type = 'order', startIndex = 1)
       if (buyerName && buyerName !== 'Ẩn danh') {
         subInfoHtml = `<div class="sub-info">Người mua: <span class="highlight-user">${escapeHtml(buyerName)}</span></div>`;
       }
-    } else if (type === 'ah' && item.seller && item.seller !== 'Ẩn danh') {
-      subInfoHtml = `<div class="sub-info">Người bán: <span class="highlight-user">${escapeHtml(item.seller)}</span></div>`;
+    } else if (type === 'ah') {
+      const infoParts = [];
+      if (item.seller && item.seller !== 'Ẩn danh') {
+        infoParts.push(`<div class="sub-info">Người bán: <span class="highlight-user">${escapeHtml(item.seller)}</span></div>`);
+      }
+      const toolParts = [];
+      if (item.toolEffect) toolParts.push(escapeHtml(item.toolEffect));
+      if (item.toolDuration) toolParts.push(`ʜạɴ sử ᴅụɴɢ: <span class="highlight-user">${escapeHtml(item.toolDuration)}</span>`);
+      if (toolParts.length > 0) {
+        infoParts.push(`<div class="sub-info">${toolParts.join(' | ')}</div>`);
+      }
+      subInfoHtml = infoParts.join('');
     }
 
     const count = parseInt(item.count) || 1;
@@ -594,7 +604,7 @@ function generateTableContainerHtml(title, rowsHtml) {
  * @param {string} type - 'ah' | 'order'
  * @returns {Promise<Array<Buffer>>}
  */
-async function renderBatchTablePages(titlePrefix, itemQuery, pages, type = 'order') {
+async function renderBatchTablePages(titlePrefix, itemQuery, pages, type = 'order', pageSize = 9) {
   if (!Array.isArray(pages) || pages.length === 0) return [];
 
   let templateContent = '';
@@ -611,7 +621,7 @@ async function renderBatchTablePages(titlePrefix, itemQuery, pages, type = 'orde
     const title = totalPages > 1
       ? `${titlePrefix}: ${itemQuery} (TRANG ${pageNum}/${totalPages})`
       : `${titlePrefix}: ${itemQuery}`;
-    const startIndex = pageIdx * 9 + 1;
+    const startIndex = pageIdx * pageSize + 1;
     const rowsHtml = generateTableRowsHtml(pageItems, itemQuery, type, startIndex);
     return generateTableContainerHtml(title, rowsHtml);
   }).join('\n');
