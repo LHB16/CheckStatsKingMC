@@ -1468,6 +1468,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
         },
         deferReply: async () => {
           interaction._replyMessage = await message.channel.send('⏳ Đang xử lý yêu cầu...');
+          return interaction._replyMessage;
         },
         editReply: async (data) => {
           const finalData = attachTip(data);
@@ -1476,20 +1477,25 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
               ? { content: finalData }
               : { content: '', ...finalData };
             try {
-              await interaction._replyMessage.edit(editPayload);
+              interaction._replyMessage = await interaction._replyMessage.edit(editPayload);
+              return interaction._replyMessage;
             } catch (editErr) {
               console.warn('[Index] Không thể sửa replyMessage, gửi tin nhắn mới:', editErr.message);
-              await message.channel.send(finalData);
+              interaction._replyMessage = await message.channel.send(finalData);
+              return interaction._replyMessage;
             }
           } else {
-            await message.channel.send(finalData);
+            interaction._replyMessage = await message.channel.send(finalData);
+            return interaction._replyMessage;
           }
         },
         reply: async (data) => {
-          await message.channel.send(attachTip(data));
+          interaction._replyMessage = await message.channel.send(attachTip(data));
+          return interaction._replyMessage;
         },
+        fetchReply: async () => interaction._replyMessage || null,
         followUp: async (data) => {
-          await message.channel.send(data);
+          return await message.channel.send(data);
         }
       };
 

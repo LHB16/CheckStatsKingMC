@@ -155,17 +155,17 @@ module.exports = {
     let responseMsg = null;
     if (interaction.reply) {
       const res = await interaction.reply(generatePayload(currentPage, currentSelectedItem));
-      // Lấy Message object nếu là Slash Command
-      if (interaction.fetchReply) {
+      // Ưu tiên nhận trực tiếp Message object (lệnh tiền tố ?item); fallback fetchReply cho Slash Command (/item)
+      if (res && typeof res.createMessageComponentCollector === 'function') {
+        responseMsg = res;
+      } else if (interaction.fetchReply) {
         try {
           responseMsg = await interaction.fetchReply();
         } catch (_) {}
-      } else if (res && typeof res.createMessageComponentCollector === 'function') {
-        responseMsg = res;
       }
     }
 
-    if (!responseMsg) return;
+    if (!responseMsg || typeof responseMsg.createMessageComponentCollector !== 'function') return;
 
     // 5. Thiết lập Collector lắng nghe sự kiện tương tác (Menu & Buttons)
     const collector = responseMsg.createMessageComponentCollector({
@@ -173,42 +173,54 @@ module.exports = {
     });
 
     collector.on('collect', async componentInteraction => {
-      // Chỉ cho phép người thực hiện lệnh tương tác
-      if (componentInteraction.user.id !== targetUserId) {
-        return await componentInteraction.reply({
-          content: '⚠️ Bạn không phải là người gọi lệnh tìm kiếm này!',
-          ephemeral: true
-        });
-      }
-
-      // Xử lý khi chọn vật phẩm trong Dropdown
-      if (componentInteraction.isStringSelectMenu() && componentInteraction.customId === selectMenuId) {
-        const selectedName = componentInteraction.values[0];
-        const selectedDetail = getItemDetail(selectedName);
-
-        if (!selectedDetail) {
+      try {
+        // Chỉ cho phép người thực hiện lệnh tương tác
+        if (componentInteraction.user.id !== targetUserId) {
           return await componentInteraction.reply({
-            content: '❌ Không thể tìm thấy dữ liệu chi tiết của vật phẩm này!',
+            content: '⚠️ Bạn không phải là người gọi lệnh tìm kiếm này!',
             ephemeral: true
           });
         }
 
-        currentSelectedItem = selectedDetail;
-        await componentInteraction.update(generatePayload(currentPage, currentSelectedItem));
-      }
-      // Xử lý khi bấm nút chuyển trang
-      else if (componentInteraction.isButton()) {
-        if (componentInteraction.customId === prevBtnId) {
-          if (currentPage > 0) {
-            currentPage--;
+        // Xử lý khi chọn vật phẩm trong Dropdown
+        if (componentInteraction.isStringSelectMenu() && componentInteraction.customId === selectMenuId) {
+          const selectedName = componentInteraction.values[0];
+          const selectedDetail = getItemDetail(selectedName);
+
+          if (!selectedDetail) {
+            return await componentInteraction.reply({
+              content: '❌ Không thể tìm thấy dữ liệu chi tiết của vật phẩm này!',
+              ephemeral: true
+            });
           }
-          await componentInteraction.update(generatePayload(currentPage, currentSelectedItem));
-        } else if (componentInteraction.customId === nextBtnId) {
-          if (currentPage < totalPages - 1) {
-            currentPage++;
-          }
+
+          currentSelectedItem = selectedDetail;
           await componentInteraction.update(generatePayload(currentPage, currentSelectedItem));
         }
+        // Xử lý khi bấm nút chuyển trang
+        else if (componentInteraction.isButton()) {
+          if (componentInteraction.customId === prevBtnId) {
+            if (currentPage > 0) {
+              currentPage--;
+            }
+            await componentInteraction.update(generatePayload(currentPage, currentSelectedItem));
+          } else if (componentInteraction.customId === nextBtnId) {
+            if (currentPage < totalPages - 1) {
+              currentPage++;
+            }
+            await componentInteraction.update(generatePayload(currentPage, currentSelectedItem));
+          }
+        }
+      } catch (err) {
+        console.error('[ItemCommand] Lỗi xử lý tương tác dropdown/nút bấm:', err);
+        try {
+          const errPayload = { content: `❌ Lỗi hiển thị vật phẩm: \`${err.message}\``, ephemeral: true };
+          if (componentInteraction.replied || componentInteraction.deferred) {
+            await componentInteraction.followUp(errPayload);
+          } else {
+            await componentInteraction.reply(errPayload);
+          }
+        } catch (_) {}
       }
     });
 
