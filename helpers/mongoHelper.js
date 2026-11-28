@@ -100,6 +100,7 @@ let RenderAccountModel = null;
 let WispbyteAccountModel = null;
 let BotHostingAccountModel = null;
 let SystemConfigModel = null;
+let ItemWorthModel = null;
 
 // Khởi tạo Wispbyte Account Schema (Lưu trữ nhiều tài khoản Wispbyte để tự động gia hạn 14 ngày / 24h)
 function setupWispbyteAccountModel() {
@@ -226,6 +227,37 @@ function setupLeaderboardModel() {
   return LeaderboardModel;
 }
 
+// Khởi tạo ItemWorth Schema (Lưu trữ bảng giá bán /worth từ cụm KingSMP)
+function setupItemWorthModel() {
+  if (ItemWorthModel) return ItemWorthModel;
+
+  const ItemWorthSchema = new mongoose.Schema({
+    itemKey: { type: String, required: true, unique: true, index: true },
+    itemId: { type: String, required: true, index: true },
+    displayName: { type: String, default: '' },
+    vietnameseName: { type: String, default: '' },
+    sellPrice: { type: Number, default: 0, index: true },
+    sellPriceRaw: { type: String, default: '' },
+    multiplier: { type: Number, default: 1 },
+    multiplierRaw: { type: String, default: '' },
+    category: { type: String, default: '', index: true },
+    stackSize: { type: Number, default: 64 },
+    page: { type: Number, default: 1 },
+    slot: { type: Number, default: 0 },
+    rawLore: { type: [String], default: [] },
+    scrapedAt: { type: Date, default: Date.now }
+  }, {
+    timestamps: true
+  });
+
+  ItemWorthModel = mongoose.models.ItemWorth || mongoose.model('ItemWorth', ItemWorthSchema);
+  return ItemWorthModel;
+}
+
+function getItemWorthModel() {
+  return setupItemWorthModel();
+}
+
 function getLeaderboardModel() {
   return setupLeaderboardModel();
 }
@@ -264,6 +296,7 @@ async function connectMongo() {
     setupWispbyteAccountModel();
     setupBotHostingAccountModel();
     setupSystemConfigModel();
+    setupItemWorthModel();
     return true;
   }
 
@@ -290,6 +323,7 @@ async function connectMongo() {
         setupWispbyteAccountModel();
         setupBotHostingAccountModel();
         setupSystemConfigModel();
+        setupItemWorthModel();
         console.log('✅ [MongoHelper] Kết nối MongoDB Atlas THÀNH CÔNG!');
       }
       return isConnected;
@@ -586,6 +620,83 @@ async function deleteBotHostingAccount(accountId) {
   }
 }
 
+/**
+ * Lấy toàn bộ danh sách giá vật phẩm (/worth) từ MongoDB
+ */
+async function getAllItemWorths() {
+  try {
+    if (!isMongoAvailable()) return [];
+    const Model = setupItemWorthModel();
+    return await Model.find({}).sort({ page: 1, slot: 1 }).lean();
+  } catch (err) {
+    console.warn('[MongoHelper] Lỗi lấy danh sách ItemWorth:', err.message);
+    return [];
+  }
+}
+
+/**
+ * Tra cứu giá bán (/worth) theo Minecraft Item ID
+ */
+async function getItemWorthById(itemId) {
+  try {
+    if (!itemId || !isMongoAvailable()) return null;
+    const cleanId = String(itemId).toLowerCase().replace(/^minecraft:/i, '').trim();
+    if (!cleanId) return null;
+    const Model = setupItemWorthModel();
+    return await Model.findOne({ $or: [{ itemKey: cleanId }, { itemId: cleanId }] }).lean();
+  } catch (err) {
+    console.warn(`[MongoHelper] Lỗi lấy ItemWorth [${itemId}]:`, err.message);
+    return null;
+  }
+}
+
+/**
+ * Ghi hàng loạt (upsert) danh sách giá vật phẩm (/worth) vào MongoDB
+ */
+async function bulkUpsertItemWorths(items = []) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { matchedCount: 0, modifiedCount: 0, upsertedCount: 0 };
+  }
+  const connected = await connectMongo();
+  if (!connected) {
+    throw new Error('Không thể kết nối MongoDB để lưu bảng giá /worth.');
+  }
+
+  const Model = setupItemWorthModel();
+  const scrapedAt = new Date();
+  const operations = items.map(item => ({
+    updateOne: {
+      filter: { itemKey: item.itemKey },
+      update: {
+        $set: {
+          itemKey: item.itemKey,
+          itemId: item.itemId,
+          displayName: item.displayName || item.itemId,
+          vietnameseName: item.vietnameseName || '',
+          sellPrice: Number.isFinite(item.sellPrice) ? item.sellPrice : 0,
+          sellPriceRaw: item.sellPriceRaw || '',
+          multiplier: Number.isFinite(item.multiplier) ? item.multiplier : 1,
+          multiplierRaw: item.multiplierRaw || '',
+          category: item.category || '',
+          stackSize: item.stackSize || 64,
+          page: item.page || 1,
+          slot: item.slot ?? 0,
+          rawLore: Array.isArray(item.rawLore) ? item.rawLore : [],
+          scrapedAt: item.scrapedAt ? new Date(item.scrapedAt) : scrapedAt
+        }
+      },
+      upsert: true
+    }
+  }));
+
+  const res = await Model.bulkWrite(operations, { ordered: false });
+  return {
+    matchedCount: res.matchedCount || 0,
+    modifiedCount: res.modifiedCount || 0,
+    upsertedCount: res.upsertedCount || 0
+  };
+}
+
 module.exports = {
   connectMongo,
   isMongoAvailable,
@@ -593,6 +704,7 @@ module.exports = {
   getDiscordGuildModel,
   getDonationConfigModel,
   getLeaderboardModel,
+  getItemWorthModel,
   getRenderAccountModel,
   getWispbyteAccountModel,
   getBotHostingAccountModel,
@@ -601,6 +713,7 @@ module.exports = {
   setupDiscordGuildModel,
   setupDonationConfigModel,
   setupLeaderboardModel,
+  setupItemWorthModel,
   setupRenderAccountModel,
   setupWispbyteAccountModel,
   setupBotHostingAccountModel,
@@ -609,6 +722,9 @@ module.exports = {
   getDonationConfig,
   getSystemConfig,
   setSystemConfig,
+  getAllItemWorths,
+  getItemWorthById,
+  bulkUpsertItemWorths,
   getAllRenderAccounts,
   saveRenderAccount,
   deleteRenderAccount,

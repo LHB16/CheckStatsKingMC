@@ -16,7 +16,8 @@ const {
   searchItems,
   getItemDetail,
   formatItemEmbed,
-  resolveSelectMenuEmoji
+  resolveSelectMenuEmoji,
+  ensureWorthLoaded
 } = require('../helpers/itemHelper');
 const { getCustomEmoji } = require('../helpers/utils');
 
@@ -45,7 +46,8 @@ module.exports = {
       return;
     }
 
-    // 2. Tìm kiếm vật phẩm trong cơ sở dữ liệu Minecraft 1.21.4 (Không giới hạn để hỗ trợ phân trang)
+    // 2. Đảm bảo bảng giá /worth đã được nạp (từ RAM/JSON/MongoDB) rồi tìm kiếm vật phẩm
+    await ensureWorthLoaded().catch(() => {});
     const items = searchItems(query);
 
     // Không tìm thấy vật phẩm

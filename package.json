@@ -10,7 +10,8 @@
     "build:dashboard": "npm run --prefix dashboard build",
     "emoji:optimize": "node scripts/optimize_textures_to_emojis.js",
     "emoji:upload": "node scripts/upload_discord_emojis.js",
-    "emoji:sync": "node scripts/upload_discord_emojis.js --sync-only"
+    "emoji:sync": "node scripts/upload_discord_emojis.js --sync-only",
+    "worth:scan": "node scripts/worth_scanner.js"
   },
   "dependencies": {
     "discord.js": "^14.15.3",

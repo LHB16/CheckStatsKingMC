@@ -122,7 +122,7 @@ let Client, GatewayIntentBits, Partials;
 let QueueDispatcher, CommandHandler, handleReportButtons, sendBanAlert, configHelper;
 let handleAiChatMessage, handleMathMessage, isMathExpression, trackerHelper;
 let handleTrackerButtons, buildTrackerOverviewMessage, handlePaginationButtons;
-let getCustomEmoji, handleDashboardRequest, syncDiscordGuilds, renderManager, wispbyteManager, botHostingManager, masterElection;
+let getCustomEmoji, handleDashboardRequest, syncDiscordGuilds, renderManager, wispbyteManager, botHostingManager, masterElection, itemHelper;
 
 if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
   ({ Client, GatewayIntentBits, Partials } = require('discord.js'));
@@ -141,6 +141,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
   wispbyteManager = require('./helpers/wispbyteManager');
   botHostingManager = require('./helpers/botHostingManager');
   masterElection = require('./helpers/masterElection');
+  itemHelper = require('./helpers/itemHelper');
 }
 
 // Cấu hình định danh Vệ tinh (Satellite Worker cho Wispbyte)
@@ -557,6 +558,9 @@ if (shouldSkipMongoOnWispbyte) {
 } else {
   connectMongo().then(async (connected) => {
     skinHelper.initSkinHelper().catch(e => console.warn('[SkinHelper] Lỗi khởi tạo:', e.message));
+    if (itemHelper) {
+      itemHelper.initWorthCache().catch(e => console.warn('[ItemHelper] Lỗi nạp giá /worth:', e.message));
+    }
     if (connected) {
       if (localMcBot) {
         if (!hasInitialSavedCreds) {
@@ -1244,6 +1248,10 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       trackerHelper.initTracker().catch(() => {});
       // Khởi tạo hệ thống lưu trữ skin (MongoDB / JSON)
       skinHelper.initSkinHelper().catch(() => {});
+      // Khởi tạo bộ nhớ đệm giá /worth cho lệnh /item (MongoDB / JSON)
+      if (itemHelper) {
+        itemHelper.initWorthCache().catch(() => {});
+      }
     }
 
     // Khởi chạy tiến trình kiểm tra số dư định kỳ 1 giờ / lần (nếu chưa chạy)
