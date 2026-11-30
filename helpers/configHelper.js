@@ -19,6 +19,7 @@ const CONFIG_PATH = path.join(__dirname, '../config.json');
 
 const defaultConfig = {
   displayMode: 'text',
+  trackerEnabled: true,
   restrictionMode: 'whitelist', // 'whitelist' | 'blacklist' | 'membership' | 'none'
   mainGuildId: '1515285801091731517',
   whitelistGuildIds: ['1515285801091731517'],
@@ -59,6 +60,9 @@ function loadLocalConfig() {
         merged.whitelistGuildIds = [String(merged.allowedGuildId).trim()];
       }
       merged.blacklistGuildIds = normalizeIds(merged.blacklistGuildIds);
+      if (typeof merged.trackerEnabled !== 'boolean') {
+        merged.trackerEnabled = true;
+      }
 
       return merged;
     }
@@ -97,6 +101,9 @@ async function syncFromMongo() {
           merged.whitelistGuildIds = [String(merged.allowedGuildId).trim()];
         }
         merged.blacklistGuildIds = normalizeIds(merged.blacklistGuildIds);
+        if (typeof merged.trackerEnabled !== 'boolean') {
+          merged.trackerEnabled = true;
+        }
         currentConfig = merged;
         saveLocalConfig(currentConfig);
       } else {
@@ -220,6 +227,14 @@ module.exports = {
     currentConfig.displayMode = currentConfig.displayMode === 'image' ? 'text' : 'image';
     persistConfig();
     return currentConfig.displayMode;
+  },
+  isTrackerEnabled() {
+    return currentConfig.trackerEnabled !== false;
+  },
+  setTrackerEnabled(enabled) {
+    currentConfig.trackerEnabled = Boolean(enabled);
+    persistConfig();
+    return currentConfig.trackerEnabled;
   },
   getRestrictionMode() {
     return currentConfig.restrictionMode || 'whitelist';

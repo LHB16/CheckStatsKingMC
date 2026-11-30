@@ -4,6 +4,7 @@
 
 const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, AttachmentBuilder } = require('discord.js');
 const trackerHelper = require('../helpers/trackerHelper');
+const configHelper = require('../helpers/configHelper');
 const { renderBalanceChart } = require('../helpers/renderHelper');
 const { getCustomEmoji, formatTimeAgo, formatVietnamTime } = require('../helpers/utils');
 const skinHelper = require('../helpers/skinHelper');
@@ -36,6 +37,15 @@ async function handleTrackerButtons(interaction) {
   if (customId.startsWith('track_bal_')) {
     const playerName = customId.replace('track_bal_', '').trim();
     if (!playerName) return false;
+
+    if (!configHelper.isTrackerEnabled()) {
+      const barrierEmoji = getCustomEmoji('barrier');
+      await interaction.reply({
+        content: `${barrierEmoji} Tính năng theo dõi & xem biến động số dư hiện đang tạm tắt bởi Admin.`,
+        ephemeral: true
+      });
+      return true;
+    }
 
     const isTracking = await trackerHelper.isTracking(playerName);
 
@@ -158,6 +168,14 @@ async function handleTrackerButtons(interaction) {
   // 2. Nút Làm mới biểu đồ
   if (customId.startsWith('refresh_chart_')) {
     const playerName = customId.replace('refresh_chart_', '').trim();
+    if (!configHelper.isTrackerEnabled()) {
+      const barrierEmoji = getCustomEmoji('barrier');
+      await interaction.reply({
+        content: `${barrierEmoji} Tính năng theo dõi & xem biến động số dư hiện đang tạm tắt bởi Admin.`,
+        ephemeral: true
+      });
+      return true;
+    }
     await interaction.deferUpdate();
 
     try {
@@ -245,20 +263,24 @@ async function handleTrackerButtons(interaction) {
         restoredEmbeds = [fallbackEmbed];
       }
 
-      const mapEmoji = getCustomEmoji('map');
-      const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-          .setCustomId(`track_bal_${playerName}`)
-          .setLabel('Xem biến động')
-          .setEmoji(mapEmoji)
-          .setStyle(ButtonStyle.Success)
-      );
+      const components = [];
+      if (configHelper.isTrackerEnabled()) {
+        const mapEmoji = getCustomEmoji('map');
+        const row = new ActionRowBuilder().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`track_bal_${playerName}`)
+            .setLabel('Xem biến động')
+            .setEmoji(mapEmoji)
+            .setStyle(ButtonStyle.Success)
+        );
+        components.push(row);
+      }
 
-      // Cập nhật lại tin nhắn: xóa bỏ attachments biểu đồ, khôi phục embed và nút xem biểu đồ
+      // Cập nhật lại tin nhắn: xóa bỏ attachments biểu đồ, khôi phục embed (ẩn nút nếu tracker đang tắt)
       await interaction.editReply({
         embeds: restoredEmbeds,
         attachments: [],
-        components: [row]
+        components
       });
       return true;
     } catch (err) {
@@ -306,6 +328,14 @@ async function handleTrackerButtons(interaction) {
       return true;
     }
 
+    if (!configHelper.isTrackerEnabled()) {
+      await interaction.reply({
+        content: `${barrierEmoji} Tính năng theo dõi số dư hiện đang **TẮT**. Vui lòng dùng \`!tracker on\` để bật lại trước khi kiểm tra.`,
+        ephemeral: true
+      });
+      return true;
+    }
+
     await interaction.reply({
       content: '🔄 **Đang bắt đầu chu kỳ kiểm tra số dư định kỳ cho các người chơi ngay lập tức...**',
       ephemeral: true
@@ -338,17 +368,19 @@ function buildTrackerOverviewMessage(overview, page = 1, pageSize = 8) {
   const endIndex = Math.min(startIndex + pageSize, total);
   const currentPlayers = (overview.players || []).slice(startIndex, endIndex);
 
+  const isTrackerEnabled = configHelper.isTrackerEnabled();
   const beaconEmoji = getCustomEmoji('beacon');
   const embed = new EmbedBuilder()
     .setTitle(`${beaconEmoji} HỆ THỐNG THEO DÕI SỐ DƯ (BALANCE TRACKER)`)
-    .setColor('#10b981')
+    .setColor(isTrackerEnabled ? '#10b981' : '#ef4444')
     .setThumbnail('https://mc-heads.net/head/BinhLH/3d')
     .setFooter({
       text: `Trang ${currentPage}/${totalPages} • Tổng cộng: ${total} người chơi • CheckStatsKingMC • Thiết kế bởi BinhLH`
     })
     .setTimestamp();
 
-  let desc = `• Kết nối CSDL: ${overview.isMongoConnected ? '🟢 **MongoDB Atlas (Đám mây)**' : '🟡 **Dự phòng file JSON**'}\n`;
+  let desc = `• Trạng thái hệ thống: ${isTrackerEnabled ? '🟢 **ĐANG BẬT**' : '🔴 **ĐANG TẮT** *(Ẩn nút & Dừng lịch)*'}\n`;
+  desc += `• Kết nối CSDL: ${overview.isMongoConnected ? '🟢 **MongoDB Atlas (Đám mây)**' : '🟡 **Dự phòng file JSON**'}\n`;
   desc += `• Tổng số người chơi đang theo dõi: **${total}**\n\n`;
 
   if (total === 0) {
@@ -360,7 +392,7 @@ function buildTrackerOverviewMessage(overview, page = 1, pageSize = 8) {
       desc += `**${startIndex + idx + 1}. ${p.name}**\n`;
       desc += `   └ Số dư: \`${p.latestBalance}\`${timeAgo} • Lần đo: **${p.pointsCount}** • Gần nhất: \`${timeStr}\`\n`;
     });
-    desc += `\n_Lệnh Admin: \`!tracker check\` (kiểm tra ngay) • \`!tracker add <tên>\` • \`!tracker untrack <tên>\`_`;
+    desc += `\n_Lệnh Admin: \`!tracker on/off\` • \`!tracker check\` • \`!tracker add <tên>\` • \`!tracker untrack <tên>\`_`;
   }
 
   embed.setDescription(desc);
@@ -385,6 +417,7 @@ function buildTrackerOverviewMessage(overview, page = 1, pageSize = 8) {
       .setCustomId('tracker_run_check')
       .setLabel('🔄 Kiểm tra ngay')
       .setStyle(ButtonStyle.Success)
+      .setDisabled(!isTrackerEnabled)
   );
 
   return { embeds: [embed], components: [row] };

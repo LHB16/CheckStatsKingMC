@@ -756,6 +756,7 @@ if (shouldSkipMongoOnWispbyte) {
       }
       if (configHelper) {
         await configHelper.syncFromMongo();
+        syncTrackerSchedulerState(queueDispatcher);
       }
       syncMasterKeepalive().catch(() => {});
     }
@@ -1285,6 +1286,9 @@ const server = http.createServer(async (req, res) => {
         queueDispatcher,
         discordClient: global.globalDiscordClient,
         runCheckCycle: () => {
+          if (configHelper && !configHelper.isTrackerEnabled()) {
+            return Promise.reject(new Error('Tính năng theo dõi số dư hiện đang TẮT'));
+          }
           if (typeof global.runTrackerCheckCycle === 'function') {
             return global.runTrackerCheckCycle();
           }
@@ -1308,11 +1312,51 @@ server.listen(PORT, HOST, () => {
   }, 3000);
 });
 
+let isDiscordClientReady = false;
+
+/**
+ * Dừng tiến trình kiểm tra số dư định kỳ nếu đang chạy
+ */
+function stopTrackerScheduler() {
+  if (global.trackerSchedulerInstance && global.trackerSchedulerInstance.timer) {
+    clearInterval(global.trackerSchedulerInstance.timer);
+    console.log('[TrackerScheduler] ⏹️ Đã dừng tiến trình theo dõi số dư định kỳ.');
+  }
+  global.trackerSchedulerInstance = null;
+  global.runTrackerCheckCycle = null;
+}
+
+/**
+ * Đồng bộ trạng thái bật/tắt của Tracker Scheduler theo cấu hình hiện tại
+ */
+function syncTrackerSchedulerState(qd, forceStart = false) {
+  if (BOT_ROLE === 'worker') return;
+  const isEnabled = configHelper ? configHelper.isTrackerEnabled() : true;
+  const isNodeActive = BOT_ROLE === 'standalone'
+    ? (isDiscordClientReady || forceStart)
+    : (BOT_ROLE === 'master' && Boolean(masterElection && masterElection.isLeader));
+
+  if (!isEnabled) {
+    stopTrackerScheduler();
+    return;
+  }
+
+  if (isNodeActive && !global.trackerSchedulerInstance && qd) {
+    global.trackerSchedulerInstance = startTrackerScheduler(qd);
+    global.runTrackerCheckCycle = global.trackerSchedulerInstance?.runCheckCycle || null;
+  }
+}
+
 /**
  * Tiến trình kiểm tra định kỳ số dư toàn bộ người chơi đang được theo dõi
  * Chạy mỗi 1 giờ trên Master Node
  */
 function startTrackerScheduler(queueDispatcher) {
+  if (configHelper && !configHelper.isTrackerEnabled()) {
+    console.log('[TrackerScheduler] ⏸️ Tính năng theo dõi số dư đang TẮT. Không khởi tạo lịch kiểm tra định kỳ.');
+    return null;
+  }
+
   const ONE_HOUR_MS = 60 * 60 * 1000;
   const intervalMs = parseInt(process.env.TRACKER_INTERVAL_MS) || ONE_HOUR_MS;
 
@@ -1358,6 +1402,20 @@ function startTrackerScheduler(queueDispatcher) {
         statusMsg = targetContext.message || null;
         targetInteraction = targetContext.interaction || null;
       }
+    }
+
+    if (configHelper && !configHelper.isTrackerEnabled()) {
+      const barrierEmoji = getCustomEmoji('barrier');
+      const disabledMsg = `${barrierEmoji} Tính năng theo dõi số dư hiện đang **TẮT**. Vui lòng dùng \`!tracker on\` để bật lại trước khi kiểm tra.`;
+      console.log('[TrackerScheduler] ⏸️ Bỏ qua chu kỳ kiểm tra vì tính năng theo dõi đang TẮT.');
+      if (targetInteraction) {
+        await targetInteraction.editReply({ content: disabledMsg }).catch(() => {});
+      } else if (statusMsg) {
+        await statusMsg.edit(disabledMsg).catch(() => {});
+      } else if (targetChannel) {
+        await safeSend(targetChannel, disabledMsg).catch(() => {});
+      }
+      return;
     }
 
     if (isChecking) {
@@ -1569,11 +1627,9 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       }
     }
 
-    // Khởi chạy tiến trình kiểm tra số dư định kỳ 1 giờ / lần (nếu chưa chạy)
-    if (!global.trackerSchedulerInstance) {
-      global.trackerSchedulerInstance = startTrackerScheduler(queueDispatcher);
-      global.runTrackerCheckCycle = global.trackerSchedulerInstance?.runCheckCycle;
-    }
+    // Khởi chạy tiến trình kiểm tra số dư định kỳ 1 giờ / lần (chỉ khi tính năng tracker đang BẬT)
+    isDiscordClientReady = true;
+    syncTrackerSchedulerState(queueDispatcher);
 
     // Khởi chạy bộ lập lịch tự động truy cập Wispbyte Client Panel 24h / lần cho đa tài khoản
     wispbyteManager.startWispbyteKeepAliveScheduler({
@@ -1704,7 +1760,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
     // Danh sách lệnh hợp lệ
     const allowedCommands = ['stats', 'order', 'bal', 'ah', 'amethyst', 'online', 'ping', 'help', 'lb', 'donate', 'bounty', 'item', 'math', 'ai', 'chat'];
-    const adminCommands = ['help', 'status', 'workers', 'proxy', 'proxies', 'restart', 'mode', 'render', 'toggle', 'ai', 'tracker', 'theodoi', 'master', 'failover', 'wispbyte', 'bothost', 'bh'];
+    const adminCommands = ['help', 'status', 'workers', 'proxy', 'proxies', 'restart', 'mode', 'render', 'toggle', 'ai', 'tracker', 'track', 'theodoi', 'master', 'failover', 'wispbyte', 'bothost', 'bh'];
 
     // 2. Kiểm tra xem có phải lệnh game/người dùng hay không
     // Hỗ trợ: ?stats trong server hoặc stats trong DM
@@ -1851,7 +1907,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
     try {
       if (command === 'help') {
-         await safeSend(message.channel, '**Danh sách lệnh Admin:**\n- `!master [status/switch]`: Xem hoặc chuyển đổi quyền giữa 2 Master (Active / Standby)\n- `!status` hoặc `!workers`: Xem danh sách và trạng thái toàn bộ Workers (Local, Remote Render & Satellite Wispbyte)\n- `!proxy [list/mode/add/shared/remove/test/rotate/rebalance/help]`: Quản lý Proxy dùng chung hoặc tự phân phối nhiều Proxy cho Workers\n- `!bothost [list/add/deploy/remind/delete]`: Quản lý Worker trên Bot-Hosting.net & tự động gửi link nhắc hạn 8h sáng\n- `!wispbyte [list/add/remove/check]`: Quản lý đa tài khoản Wispbyte & tự động truy cập Client Panel 24h/lần\n- `!restart`: Random tên mới và khởi động lại bot ngay lập tức\n- `!mode` hoặc `!render`: Chuyển đổi chế độ hiển thị danh sách (Text / Image)\n- `!toggle off/on [lời nhắn]`: Bật/tắt việc nhận Slash Commands từ user khác.\n- `!ai off/on [lời nhắn]`: Bật/tắt tính năng trò chuyện AI với người dùng.\n- `!tracker [trang]`: Xem danh sách và trạng thái theo dõi số dư định kỳ (phân trang)\n- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n- `!tracker check`: Kích hoạt vòng lặp check bal cho các người chơi ngay lập tức');
+         await safeSend(message.channel, '**Danh sách lệnh Admin:**\n- `!master [status/switch]`: Xem hoặc chuyển đổi quyền giữa 2 Master (Active / Standby)\n- `!status` hoặc `!workers`: Xem danh sách và trạng thái toàn bộ Workers (Local, Remote Render & Satellite Wispbyte)\n- `!proxy [list/mode/add/shared/remove/test/rotate/rebalance/help]`: Quản lý Proxy dùng chung hoặc tự phân phối nhiều Proxy cho Workers\n- `!bothost [list/add/deploy/remind/delete]`: Quản lý Worker trên Bot-Hosting.net & tự động gửi link nhắc hạn 8h sáng\n- `!wispbyte [list/add/remove/check]`: Quản lý đa tài khoản Wispbyte & tự động truy cập Client Panel 24h/lần\n- `!restart`: Random tên mới và khởi động lại bot ngay lập tức\n- `!mode` hoặc `!render`: Chuyển đổi chế độ hiển thị danh sách (Text / Image)\n- `!toggle off/on [lời nhắn]`: Bật/tắt việc nhận Slash Commands từ user khác.\n- `!ai off/on [lời nhắn]`: Bật/tắt tính năng trò chuyện AI với người dùng.\n- `!tracker off/on` (hoặc `!track off/on`): Tắt/bật toàn bộ tính năng theo dõi số dư (ẩn nút & dừng lịch)\n- `!tracker [trang]`: Xem danh sách và trạng thái theo dõi số dư định kỳ (phân trang)\n- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n- `!tracker check`: Kích hoạt vòng lặp check bal cho các người chơi ngay lập tức');
       } else if (command === 'proxy' || command === 'proxies') {
          const sub = (args.shift() || 'list').toLowerCase();
          if (sub === 'help') {
@@ -2265,10 +2321,37 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
            txt += `\n💡 *Hệ thống tự động truy cập tất cả tài khoản mỗi 24h. Gõ \`!wispbyte check\` để chạy ngay.*`;
            return await safeSend(message.channel, txt);
          }
-      } else if (command === 'tracker' || command === 'theodoi') {
+      } else if (command === 'tracker' || command === 'track' || command === 'theodoi') {
          const sub = args.shift()?.toLowerCase();
          if (sub === 'help') {
-           return await safeSend(message.channel, '📖 **Cú pháp lệnh !tracker:**\n- `!tracker [trang]`: Xem danh sách người chơi theo dõi (mặc định trang 1, VD: `!tracker 2`)\n- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n- `!tracker check`: Kích hoạt chu kỳ kiểm tra số dư ngay lập tức');
+           return await safeSend(
+             message.channel,
+             '📖 **Cú pháp lệnh !tracker (alias: !track, !theodoi):**\n' +
+             '- `!tracker off` / `!tracker on`: Tắt hoặc bật toàn bộ tính năng theo dõi số dư (ẩn nút & dừng/chạy lịch định kỳ)\n' +
+             '- `!tracker [trang]`: Xem danh sách người chơi theo dõi (mặc định trang 1, VD: `!tracker 2`)\n' +
+             '- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n' +
+             '- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n' +
+             '- `!tracker check`: Kích hoạt chu kỳ kiểm tra số dư ngay lập tức'
+           );
+         } else if (sub === 'off' || sub === 'tat' || sub === 'disable') {
+           configHelper.setTrackerEnabled(false);
+           stopTrackerScheduler();
+           return await safeSend(
+             message.channel,
+             '🔴 Đã **TẮT** tính năng theo dõi số dư (Balance Tracker).\n' +
+             '• Tin nhắn `/bal` và `/stats` sẽ **không kèm nút Theo dõi / Xem biến động**.\n' +
+             '• Đã **dừng lịch kiểm tra định kỳ** và không tự động lên lịch mới.\n' +
+             '💡 *Dùng `!tracker on` (hoặc `!track on`) để bật lại khi cần.*'
+           );
+         } else if (sub === 'on' || sub === 'bat' || sub === 'enable') {
+           configHelper.setTrackerEnabled(true);
+           syncTrackerSchedulerState(queueDispatcher, true);
+           return await safeSend(
+             message.channel,
+             '🟢 Đã **BẬT** lại tính năng theo dõi số dư (Balance Tracker).\n' +
+             '• Tin nhắn `/bal` và `/stats` sẽ hiển thị lại nút **Theo dõi số dư / Xem biến động**.\n' +
+             '• Đã **kích hoạt lại lịch kiểm tra định kỳ**.'
+           );
          } else if (sub === 'untrack' || sub === 'remove' || sub === 'xoa') {
            const target = args.join(' ').trim();
            if (!target) {
@@ -2286,7 +2369,17 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
            await trackerHelper.setTracking(target, true);
            await safeSend(message.channel, `✅ Đã thêm người chơi **${target}** vào danh sách theo dõi số dư định kỳ!`);
          } else if (sub === 'check' || sub === 'run') {
+           if (!configHelper.isTrackerEnabled()) {
+             const barrierEmoji = getCustomEmoji('barrier');
+             return await safeSend(
+               message.channel,
+               `${barrierEmoji} Tính năng theo dõi số dư hiện đang **TẮT**. Vui lòng dùng \`!tracker on\` trước khi chạy kiểm tra định kỳ.`
+             );
+           }
            const statusMsg = await safeSend(message.channel, '🔄 **Bắt đầu chu kỳ kiểm tra số dư định kỳ cho các người chơi ngay lập tức...**');
+           if (!global.trackerSchedulerInstance) {
+             syncTrackerSchedulerState(queueDispatcher, true);
+           }
            if (global.trackerSchedulerInstance) {
              global.trackerSchedulerInstance.runCheckCycle({
                message: statusMsg,

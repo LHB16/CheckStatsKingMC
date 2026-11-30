@@ -228,6 +228,7 @@ async function handleDashboardRequest(req, res, context) {
               offline: activeWorkers.length - onlineWorkers.length
             },
             trackers: {
+              enabled: configHelper.isTrackerEnabled(),
               total: players.length,
               active: activePlayers.length,
               totalBalance,
@@ -373,6 +374,9 @@ async function handleDashboardRequest(req, res, context) {
     // POST /api/trackers/check-now
     if (pathname === '/api/trackers/check-now' && method === 'POST') {
       try {
+        if (!configHelper.isTrackerEnabled()) {
+          return sendJson(res, 400, { success: false, error: 'Tính năng theo dõi số dư hiện đang TẮT. Vui lòng bật lại trước khi quét.' });
+        }
         if (typeof runCheckCycle === 'function') {
           // Kích hoạt bất đồng bộ
           runCheckCycle().catch(e => console.error('[Dashboard] Lỗi chạy check cycle thủ công:', e.message));

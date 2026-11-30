@@ -6,6 +6,7 @@ const { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, Butt
 const { getCustomEmoji, getStatsLabel, isDecorationItem, cleanMinecraftText, smallCapsToStandardUpper } = require('../helpers/utils');
 const { recordError } = require('../helpers/reportHelper');
 const trackerHelper = require('../helpers/trackerHelper');
+const configHelper = require('../helpers/configHelper');
 const skinHelper = require('../helpers/skinHelper');
 
 module.exports = {
@@ -94,28 +95,32 @@ module.exports = {
         embed.setDescription(descriptionText);
       }
 
-      // Kiểm tra trạng thái theo dõi số dư của người chơi và thêm nút tương tác
-      const isTracking = await trackerHelper.isTracking(targetPlayer);
-      const row = new ActionRowBuilder();
-      if (!isTracking) {
-        row.addComponents(
-          new ButtonBuilder()
-            .setCustomId(`track_bal_${targetPlayer}`)
-            .setLabel('Theo dõi số dư')
-            .setEmoji(bellEmoji)
-            .setStyle(ButtonStyle.Primary)
-        );
-      } else {
-        row.addComponents(
-          new ButtonBuilder()
-            .setCustomId(`track_bal_${targetPlayer}`)
-            .setLabel('Xem biến động')
-            .setEmoji(mapEmoji)
-            .setStyle(ButtonStyle.Success)
-        );
+      // Chỉ thêm nút tương tác theo dõi số dư khi hệ thống tracker đang BẬT
+      const components = [];
+      if (configHelper.isTrackerEnabled()) {
+        const isTracking = await trackerHelper.isTracking(targetPlayer);
+        const row = new ActionRowBuilder();
+        if (!isTracking) {
+          row.addComponents(
+            new ButtonBuilder()
+              .setCustomId(`track_bal_${targetPlayer}`)
+              .setLabel('Theo dõi số dư')
+              .setEmoji(bellEmoji)
+              .setStyle(ButtonStyle.Primary)
+          );
+        } else {
+          row.addComponents(
+            new ButtonBuilder()
+              .setCustomId(`track_bal_${targetPlayer}`)
+              .setLabel('Xem biến động')
+              .setEmoji(mapEmoji)
+              .setStyle(ButtonStyle.Success)
+          );
+        }
+        components.push(row);
       }
 
-      await interaction.editReply({ embeds: [embed], components: [row] });
+      await interaction.editReply({ embeds: [embed], components });
 
     } catch (error) {
       console.error(`[Discord-Bot] Lỗi khi xử lý lệnh stats cho ${targetPlayer}:`, error.message);

@@ -6,6 +6,7 @@ const { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, Butt
 const { getCustomEmoji } = require('../helpers/utils');
 const { recordError } = require('../helpers/reportHelper');
 const trackerHelper = require('../helpers/trackerHelper');
+const configHelper = require('../helpers/configHelper');
 const skinHelper = require('../helpers/skinHelper');
 
 module.exports = {
@@ -49,12 +50,17 @@ module.exports = {
         cleanVal = cleanVal.substring(dollarIndex).replace(/balance/gi, '').trim();
       }
 
-      // Kiểm tra trạng thái theo dõi hiện tại của người chơi
-      const isTracking = await trackerHelper.isTracking(targetPlayer);
+      const isTrackerEnabled = configHelper.isTrackerEnabled();
+      let isTracking = false;
 
-      // Nếu đang được theo dõi, cập nhật luôn điểm số dư này vào lịch sử
-      if (isTracking) {
-        await trackerHelper.addBalanceRecord(targetPlayer, cleanVal);
+      if (isTrackerEnabled) {
+        // Kiểm tra trạng thái theo dõi hiện tại của người chơi
+        isTracking = await trackerHelper.isTracking(targetPlayer);
+
+        // Nếu đang được theo dõi, cập nhật luôn điểm số dư này vào lịch sử
+        if (isTracking) {
+          await trackerHelper.addBalanceRecord(targetPlayer, cleanVal);
+        }
       }
       
       const embed = new EmbedBuilder()
@@ -65,27 +71,31 @@ module.exports = {
         .setFooter({ text: 'CheckStatsKingMC • Thiết kế bởi BinhLH' })
         .setTimestamp();
 
-      // Tạo nút bấm tương tác theo dõi số dư
-      const row = new ActionRowBuilder();
-      if (!isTracking) {
-        row.addComponents(
-          new ButtonBuilder()
-            .setCustomId(`track_bal_${targetPlayer}`)
-            .setLabel('Theo dõi số dư')
-            .setEmoji(bellEmoji)
-            .setStyle(ButtonStyle.Primary)
-        );
-      } else {
-        row.addComponents(
-          new ButtonBuilder()
-            .setCustomId(`track_bal_${targetPlayer}`)
-            .setLabel('Xem biến động')
-            .setEmoji(mapEmoji)
-            .setStyle(ButtonStyle.Success)
-        );
+      // Chỉ tạo nút bấm tương tác theo dõi số dư khi hệ thống tracker đang BẬT
+      const components = [];
+      if (isTrackerEnabled) {
+        const row = new ActionRowBuilder();
+        if (!isTracking) {
+          row.addComponents(
+            new ButtonBuilder()
+              .setCustomId(`track_bal_${targetPlayer}`)
+              .setLabel('Theo dõi số dư')
+              .setEmoji(bellEmoji)
+              .setStyle(ButtonStyle.Primary)
+          );
+        } else {
+          row.addComponents(
+            new ButtonBuilder()
+              .setCustomId(`track_bal_${targetPlayer}`)
+              .setLabel('Xem biến động')
+              .setEmoji(mapEmoji)
+              .setStyle(ButtonStyle.Success)
+          );
+        }
+        components.push(row);
       }
 
-      await interaction.editReply({ embeds: [embed], components: [row] });
+      await interaction.editReply({ embeds: [embed], components });
     } catch (error) {
       console.error(`[Discord-Bot] Lỗi khi xử lý lệnh bal cho ${targetPlayer}:`, error.message);
       recordError('bal', targetPlayer, error);
