@@ -101,6 +101,7 @@ let WispbyteAccountModel = null;
 let BotHostingAccountModel = null;
 let SystemConfigModel = null;
 let ItemWorthModel = null;
+let ProxyModel = null;
 
 // Khởi tạo Wispbyte Account Schema (Lưu trữ nhiều tài khoản Wispbyte để tự động gia hạn 14 ngày / 24h)
 function setupWispbyteAccountModel() {
@@ -256,6 +257,46 @@ function setupItemWorthModel() {
 
 function getItemWorthModel() {
   return setupItemWorthModel();
+}
+
+// Khởi tạo Proxy Schema (Lưu trữ kho Proxy dùng chung & tự động phân phối cho Workers)
+function setupProxyModel() {
+  if (ProxyModel) return ProxyModel;
+
+  const ProxySchema = new mongoose.Schema({
+    proxyKey: { type: String, required: true, unique: true, index: true },
+    label: { type: String, default: '' },
+    protocol: {
+      type: String,
+      enum: ['socks5', 'socks4', 'http'],
+      default: 'socks5'
+    },
+    host: { type: String, required: true },
+    port: { type: Number, required: true },
+    username: { type: String, default: '' },
+    password: { type: String, default: '' },
+    isActive: { type: Boolean, default: true, index: true },
+    status: {
+      type: String,
+      enum: ['online', 'dead', 'limited', 'unknown'],
+      default: 'unknown'
+    },
+    latency: { type: Number, default: -1 },
+    failCount: { type: Number, default: 0 },
+    cooldownUntil: { type: Date, default: null },
+    lastCheckedAt: { type: Date, default: null },
+    lastUsedAt: { type: Date, default: null },
+    lastError: { type: String, default: '' }
+  }, {
+    timestamps: true
+  });
+
+  ProxyModel = mongoose.models.Proxy || mongoose.model('Proxy', ProxySchema);
+  return ProxyModel;
+}
+
+function getProxyModel() {
+  return setupProxyModel();
 }
 
 function getLeaderboardModel() {
@@ -697,6 +738,95 @@ async function bulkUpsertItemWorths(items = []) {
   };
 }
 
+/**
+ * Lấy toàn bộ danh sách Proxy từ MongoDB
+ */
+async function getAllProxies() {
+  try {
+    if (!isMongoAvailable()) return [];
+    const Model = setupProxyModel();
+    return await Model.find().sort({ createdAt: 1 }).lean();
+  } catch (err) {
+    console.warn('[MongoHelper] Lỗi lấy danh sách Proxy:', err.message);
+    return [];
+  }
+}
+
+/**
+ * Thêm hoặc cập nhật Proxy theo proxyKey
+ */
+async function upsertProxy(proxyData) {
+  try {
+    if (!isMongoAvailable()) return null;
+    const Model = setupProxyModel();
+    const proxyKey = String(proxyData.proxyKey || '').trim().toLowerCase();
+    if (!proxyKey) throw new Error('Thiếu proxyKey khi lưu Proxy');
+
+    const updatePayload = {
+      proxyKey,
+      label: proxyData.label !== undefined ? String(proxyData.label).trim() : '',
+      protocol: proxyData.protocol || 'socks5',
+      host: String(proxyData.host || '').trim(),
+      port: parseInt(proxyData.port, 10),
+      username: proxyData.username !== undefined ? String(proxyData.username) : '',
+      password: proxyData.password !== undefined ? String(proxyData.password) : '',
+      ...(proxyData.isActive !== undefined ? { isActive: Boolean(proxyData.isActive) } : {}),
+      ...(proxyData.status !== undefined ? { status: proxyData.status } : {}),
+      ...(proxyData.latency !== undefined ? { latency: proxyData.latency } : {}),
+      ...(proxyData.failCount !== undefined ? { failCount: proxyData.failCount } : {}),
+      ...(proxyData.cooldownUntil !== undefined ? { cooldownUntil: proxyData.cooldownUntil } : {}),
+      ...(proxyData.lastCheckedAt !== undefined ? { lastCheckedAt: proxyData.lastCheckedAt } : {}),
+      ...(proxyData.lastUsedAt !== undefined ? { lastUsedAt: proxyData.lastUsedAt } : {}),
+      ...(proxyData.lastError !== undefined ? { lastError: proxyData.lastError } : {})
+    };
+
+    return await Model.findOneAndUpdate(
+      { proxyKey },
+      { $set: updatePayload },
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+    ).lean();
+  } catch (err) {
+    console.error('[MongoHelper] Lỗi lưu Proxy:', err.message);
+    throw err;
+  }
+}
+
+/**
+ * Cập nhật Proxy theo _id
+ */
+async function updateProxyById(id, updates) {
+  try {
+    if (!isMongoAvailable()) return null;
+    const Model = setupProxyModel();
+    return await Model.findByIdAndUpdate(id, { $set: updates }, { returnDocument: 'after' }).lean();
+  } catch (err) {
+    console.warn(`[MongoHelper] Lỗi cập nhật Proxy [${id}]:`, err.message);
+    return null;
+  }
+}
+
+/**
+ * Xóa Proxy khỏi MongoDB theo _id hoặc proxyKey
+ */
+async function deleteProxyById(idOrKey) {
+  try {
+    if (!isMongoAvailable()) return false;
+    const Model = setupProxyModel();
+    const keyStr = String(idOrKey || '').trim();
+    let res = null;
+    if (mongoose.Types.ObjectId.isValid(keyStr)) {
+      res = await Model.findByIdAndDelete(keyStr);
+    }
+    if (!res) {
+      res = await Model.findOneAndDelete({ proxyKey: keyStr.toLowerCase() });
+    }
+    return !!res;
+  } catch (err) {
+    console.error('[MongoHelper] Lỗi xóa Proxy:', err.message);
+    return false;
+  }
+}
+
 module.exports = {
   connectMongo,
   isMongoAvailable,
@@ -705,6 +835,7 @@ module.exports = {
   getDonationConfigModel,
   getLeaderboardModel,
   getItemWorthModel,
+  getProxyModel,
   getRenderAccountModel,
   getWispbyteAccountModel,
   getBotHostingAccountModel,
@@ -714,6 +845,7 @@ module.exports = {
   setupDonationConfigModel,
   setupLeaderboardModel,
   setupItemWorthModel,
+  setupProxyModel,
   setupRenderAccountModel,
   setupWispbyteAccountModel,
   setupBotHostingAccountModel,
@@ -725,6 +857,10 @@ module.exports = {
   getAllItemWorths,
   getItemWorthById,
   bulkUpsertItemWorths,
+  getAllProxies,
+  upsertProxy,
+  updateProxyById,
+  deleteProxyById,
   getAllRenderAccounts,
   saveRenderAccount,
   deleteRenderAccount,

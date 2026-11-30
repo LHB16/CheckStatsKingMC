@@ -7,6 +7,7 @@ const mineflayer = require('mineflayer');
 const EventEmitter = require('events');
 const dns = require('dns');
 const skinHelper = require('./helpers/skinHelper');
+const { parseProxyString, getProxySignature, createProxySocket } = require('./helpers/proxyHelper');
 
 // Hàm loại bỏ mã màu Minecraft (§a, &a, &#RRGGBB, §x..., v.v.)
 function cleanMinecraftText(text) {
@@ -389,7 +390,7 @@ function checkServerMaintenance(text) {
 }
 
 class PersistentBot extends EventEmitter {
-  constructor(credentials, hosts, port) {
+  constructor(credentials, hosts, port, proxyConfig = null) {
     super();
     this.credentials = credentials;
     this.hosts = hosts;
@@ -398,6 +399,15 @@ class PersistentBot extends EventEmitter {
     
     this.bot = null;
     this.reconnectTimeout = null;
+    this.connectSeq = 0;
+    this.hasSocketAttached = false;
+
+    // Cấu hình Proxy (SOCKS5 / SOCKS4 / HTTP CONNECT)
+    this.proxyConfig = proxyConfig ? parseProxyString(proxyConfig) : null;
+    this.consecutiveProxyErrors = 0;
+    this.lastProxyError = '';
+    this.fastReconnectOnce = false;
+    this.suppressNextDisconnectAlert = false;
     
     // Trạng thái AFK và Ready Check
     this.afkRoutineRunning = false;
@@ -424,6 +434,87 @@ class PersistentBot extends EventEmitter {
   }
 
   /**
+   * Trả về thông tin Proxy hiện tại (đã che mật khẩu) để hiển thị trên /health, Dashboard & Discord
+   */
+  getProxyInfo() {
+    if (!this.proxyConfig) {
+      return {
+        enabled: false,
+        id: null,
+        label: '',
+        protocol: '',
+        host: '',
+        port: null,
+        maskedUrl: 'Trực tiếp (Direct)',
+        lastError: this.lastProxyError || ''
+      };
+    }
+    return {
+      enabled: true,
+      id: this.proxyConfig.id || null,
+      label: this.proxyConfig.label || '',
+      protocol: this.proxyConfig.protocol,
+      host: this.proxyConfig.host,
+      port: this.proxyConfig.port,
+      maskedUrl: this.proxyConfig.maskedUrl,
+      lastError: this.lastProxyError || ''
+    };
+  }
+
+  /**
+   * Cập nhật cấu hình Proxy động cho Bot (tự reconnect nhanh nếu Proxy thay đổi)
+   * @returns {boolean} true nếu Proxy thực sự thay đổi
+   */
+  setProxy(newProxyInput, { reconnect = true, reason = '' } = {}) {
+    const parsed = newProxyInput ? parseProxyString(newProxyInput) : null;
+    const prevSig = getProxySignature(this.proxyConfig);
+    const nextSig = getProxySignature(parsed);
+
+    if (prevSig === nextSig) {
+      // Đồng bộ metadata (id / label) mà không cần ngắt kết nối lại
+      if (parsed && this.proxyConfig) {
+        if (parsed.id) this.proxyConfig.id = parsed.id;
+        if (parsed.label !== undefined) this.proxyConfig.label = parsed.label;
+      }
+      return false;
+    }
+
+    const oldLabel = this.proxyConfig ? this.proxyConfig.maskedUrl : 'Trực tiếp';
+    const newLabel = parsed ? parsed.maskedUrl : 'Trực tiếp (Không dùng Proxy)';
+    this.proxyConfig = parsed;
+    this.consecutiveProxyErrors = 0;
+    this.lastProxyError = '';
+    this.isIpLimited = false;
+
+    console.log(`[MC-Bot] 🌐 Chuyển đổi Proxy: [${oldLabel}] ➔ [${newLabel}]${reason ? ` (${reason})` : ''}`);
+
+    if (reconnect) {
+      this.fastReconnectOnce = true;
+      this.suppressNextDisconnectAlert = true;
+      this.connectSeq++;
+
+      if (this.bot && this.hasSocketAttached) {
+        try {
+          this.bot.end('Proxy configuration updated');
+        } catch (e) {
+          this.bot = null;
+          this.scheduleReconnect(1200);
+        }
+      } else {
+        if (this.bot) {
+          try { this.bot.end('Proxy configuration updated'); } catch (e) {}
+          this.bot = null;
+        }
+        this.isBotOnline = false;
+        this.isReady = false;
+        this.scheduleReconnect(1200);
+      }
+    }
+
+    return true;
+  }
+
+  /**
    * Bật hoặc tắt mô phỏng vật lý của Mineflayer (50ms tick loop)
    * Giúp tiết kiệm CPU tối đa khi bot đứng AFK bên ngoài sảnh (KingSMP)
    */
@@ -442,18 +533,25 @@ class PersistentBot extends EventEmitter {
     this.isReady = false;
     this.isIpLimited = false;
     this.isMaintenanceKick = false;
+    this.hasSocketAttached = false;
+    const seq = ++this.connectSeq;
+    const activeProxy = this.proxyConfig ? { ...this.proxyConfig } : null;
 
     const host = this.hosts[this.currentHostIndex];
-    console.log(`[MC-Bot] Đang chuẩn bị kết nối tới ${host}:${this.port}...`);
-    try {
-      dns.lookup(host, (err, address) => {
-        if (err) {
-          console.warn(`[MC-Bot] ⚠️ DNS lookup [${host}] lỗi: ${err.message}`);
-        } else {
-          console.log(`[MC-Bot] 🌐 DNS resolved: ${host} ➔ ${address}:${this.port}`);
-        }
-      });
-    } catch (e) {}
+    if (activeProxy) {
+      console.log(`[MC-Bot] Đang chuẩn bị kết nối tới ${host}:${this.port} qua Proxy [${activeProxy.maskedUrl}]...`);
+    } else {
+      console.log(`[MC-Bot] Đang chuẩn bị kết nối tới ${host}:${this.port}...`);
+      try {
+        dns.lookup(host, (err, address) => {
+          if (err) {
+            console.warn(`[MC-Bot] ⚠️ DNS lookup [${host}] lỗi: ${err.message}`);
+          } else {
+            console.log(`[MC-Bot] 🌐 DNS resolved: ${host} ➔ ${address}:${this.port}`);
+          }
+        });
+      } catch (e) {}
+    }
 
     const options = {
       host: host,
@@ -481,22 +579,69 @@ class PersistentBot extends EventEmitter {
       }
     };
 
+    if (activeProxy) {
+      options.connect = (client) => {
+        Promise.resolve()
+          .then(() => createProxySocket({
+            proxy: activeProxy,
+            targetHost: host,
+            targetPort: this.port,
+            timeoutMs: 20000,
+            resolveSrv: true
+          }))
+          .then(({ socket, resolvedTarget }) => {
+            if (seq !== this.connectSeq) {
+              try { socket.destroy(); } catch (e) {}
+              return;
+            }
+            this.hasSocketAttached = true;
+            this.consecutiveProxyErrors = 0;
+            this.lastProxyError = '';
+            console.log(`[MC-Bot] 🔌 Đã thiết lập Tunnel Proxy [${activeProxy.maskedUrl}] ➔ ${resolvedTarget.host}:${resolvedTarget.port}!`);
+            client.setSocket(socket);
+            client.emit('connect');
+          })
+          .catch((err) => {
+            if (seq !== this.connectSeq) return;
+            const errMsg = err && err.message ? err.message : String(err);
+            this.consecutiveProxyErrors++;
+            this.lastProxyError = errMsg;
+            console.error(`[MC-Bot] ❌ Lỗi kết nối qua Proxy [${activeProxy.maskedUrl}] (lần ${this.consecutiveProxyErrors}): ${errMsg}`);
+            this.emit('proxyError', {
+              proxy: activeProxy,
+              error: errMsg,
+              consecutiveErrors: this.consecutiveProxyErrors
+            });
+            try { client.emit('error', err); } catch (e) {}
+            try { client.emit('end', 'Proxy connection failed'); } catch (e) {}
+          });
+      };
+    }
+
     if (this.credentials.authType === 'microsoft') {
       options.auth = 'microsoft';
     } else {
       options.auth = 'offline';
     }
 
+    let botRef = null;
     try {
       this.bot = mineflayer.createBot(options);
+      botRef = this.bot;
       this.authSent = false;
+      if (!activeProxy) {
+        this.hasSocketAttached = true;
+      }
 
       // Lắng nghe trạng thái TCP Socket ở tầng giao vận
       if (this.bot._client) {
         this.bot._client.on('connect', () => {
-          console.log(`[MC-Bot] 🔌 TCP Socket đã kết nối thành công tới ${host}:${this.port}! Đang gửi packet bắt tay (handshake)...`);
+          if (this.bot !== botRef) return;
+          this.hasSocketAttached = true;
+          console.log(`[MC-Bot] 🔌 TCP Socket đã kết nối thành công tới ${host}:${this.port}${activeProxy ? ` (qua ${activeProxy.maskedUrl})` : ''}! Đang gửi packet bắt tay (handshake)...`);
         });
         this.bot._client.on('error', (err) => {
+          if (this.bot !== botRef) return;
           const msg = err && err.message ? err.message : String(err);
           if (
             msg.includes('bounds of the managed data') ||
@@ -508,11 +653,13 @@ class PersistentBot extends EventEmitter {
           console.error(`[MC-Bot] ❌ TCP Socket gặp lỗi [${host}:${this.port}]: ${msg}`);
         });
         this.bot._client.on('close', (hadError) => {
+          if (this.bot !== botRef) return;
           console.log(`[MC-Bot] 🔌 TCP Socket đã đóng ${hadError ? '(do gặp lỗi)' : '(bình thường)'}.`);
         });
       }
 
       this.bot.on('login', () => {
+        if (this.bot !== botRef) return;
         console.log(`[MC-Bot] 👤 Đã nhận Login packet thành công từ server! Đang đợi tải thế giới (Spawn)...`);
       });
     } catch (e) {
@@ -523,16 +670,30 @@ class PersistentBot extends EventEmitter {
 
     // Bộ hẹn giờ chống treo kết nối (Connect Watchdog 40s): Nếu quá 40s chưa spawn vào server thì đổi host & kết nối lại
     const connectWatchdog = setTimeout(() => {
+      if (seq !== this.connectSeq || this.bot !== botRef) return;
       if (!this.isBotOnline) {
-        console.warn(`[MC-Bot] ⚠️ Quá 40s chưa spawn vào ${host}:${this.port}. Đang đóng kết nối treo để chuyển sang host tiếp theo...`);
+        console.warn(`[MC-Bot] ⚠️ Quá 40s chưa spawn vào ${host}:${this.port}${activeProxy ? ` (Proxy: ${activeProxy.maskedUrl})` : ''}. Đang đóng kết nối treo để kết nối lại...`);
+        if (activeProxy) {
+          this.consecutiveProxyErrors++;
+          this.lastProxyError = 'Connect watchdog timeout (40s)';
+          this.emit('proxyError', {
+            proxy: activeProxy,
+            error: 'Connect watchdog timeout (40s)',
+            consecutiveErrors: this.consecutiveProxyErrors
+          });
+        }
         try {
-          if (this.bot) {
+          if (this.bot && this.hasSocketAttached) {
             this.bot.end('Connect watchdog timeout (40s)');
           } else {
+            this.connectSeq++;
+            this.bot = null;
             this.currentHostIndex = (this.currentHostIndex + 1) % this.hosts.length;
             this.scheduleReconnect();
           }
         } catch (err) {
+          this.connectSeq++;
+          this.bot = null;
           this.currentHostIndex = (this.currentHostIndex + 1) % this.hosts.length;
           this.scheduleReconnect();
         }
@@ -540,11 +701,12 @@ class PersistentBot extends EventEmitter {
     }, 40000);
     this.afkTimers.push(connectWatchdog);
 
-    this.registerEvents();
+    this.registerEvents(botRef);
   }
 
-  registerEvents() {
-    this.bot.on('error', (err) => {
+  registerEvents(botRef = this.bot) {
+    botRef.on('error', (err) => {
+      if (this.bot !== botRef) return;
       const msg = err && err.message ? err.message : String(err);
 
       // Bỏ qua hoặc cảnh báo ngắn gọn các lỗi không tương thích packet chunk/palette/buffer từ KingMC
@@ -561,7 +723,8 @@ class PersistentBot extends EventEmitter {
       console.error(`[MC-Bot] Lỗi kết nối: ${msg}`);
     });
 
-    this.bot.on('kicked', (reason) => {
+    botRef.on('kicked', (reason) => {
+      if (this.bot !== botRef) return;
       const rawReasonStr = typeof reason === 'string' ? reason : JSON.stringify(reason);
       const parsedReason = parseMinecraftJSON(reason) || rawReasonStr;
       const cleanReason = cleanMinecraftText(parsedReason).replace(/\s*\n\s*/g, ' | ') || cleanMinecraftText(rawReasonStr);
@@ -575,8 +738,12 @@ class PersistentBot extends EventEmitter {
       } else if (checkIpLimit(lowerReason)) {
         console.warn(`[MC-Bot] 🚨 ĐÃ PHÁT HIỆN BỊ KICK DO GIỚI HẠN IP: ${cleanReason}`);
         this.isIpLimited = true;
-        this.emit('ipLimitDetected', { username: this.credentials.username, reason: cleanReason });
-        this.emit('notifyAdmin', `🚨 **Worker [\`${this.credentials.username}\`]** bị kick do giới hạn IP KingMC: \`${cleanReason}\``);
+        this.emit('ipLimitDetected', {
+          username: this.credentials.username,
+          reason: cleanReason,
+          proxy: this.proxyConfig
+        });
+        this.emit('notifyAdmin', `🚨 **Worker [\`${this.credentials.username}\`]** bị kick do giới hạn IP KingMC: \`${cleanReason}\`${this.proxyConfig ? `\n🌐 Proxy: \`${this.proxyConfig.maskedUrl}\`` : ''}`);
       } else if (lowerReason.includes('ban') || lowerReason.includes('banned') || lowerReason.includes('bị cấm') || lowerReason.includes('bi cam') || lowerReason.includes('bị ban') || lowerReason.includes('bi ban')) {
         const oldName = this.credentials.username;
         const newName = generateRandomUsername(10);
@@ -592,30 +759,47 @@ class PersistentBot extends EventEmitter {
       }
     });
 
-    this.bot.on('end', (reason) => {
+    botRef.on('end', (reason) => {
+      if (this.bot !== botRef) return;
       this.isBotOnline = false;
       this.isReady = false;
-      const reconnectDelayMs = this.isMaintenanceKick ? 10 * 60 * 1000 : (this.isIpLimited ? 60000 : 10000);
-      const waitLabel = this.isMaintenanceKick ? '10 phút (chờ bảo trì)' : `${Math.round(reconnectDelayMs / 1000)} giây`;
+      this.hasSocketAttached = false;
+
+      const isFastReconnect = this.fastReconnectOnce;
+      const suppressAlert = this.suppressNextDisconnectAlert;
+      this.fastReconnectOnce = false;
+      this.suppressNextDisconnectAlert = false;
+
+      const reconnectDelayMs = isFastReconnect
+        ? 1500
+        : (this.isMaintenanceKick ? 10 * 60 * 1000 : (this.isIpLimited ? 60000 : 10000));
+      const waitLabel = isFastReconnect
+        ? '1.5 giây (đổi Proxy)'
+        : (this.isMaintenanceKick ? '10 phút (chờ bảo trì)' : `${Math.round(reconnectDelayMs / 1000)} giây`);
       console.log(`[MC-Bot] Mất kết nối. Đang lên lịch Reconnect sau ${waitLabel}...`);
-      if (!this.isMaintenanceKick) {
+      if (!this.isMaintenanceKick && !suppressAlert) {
         this.emit('notifyAdmin', `🔴 **Worker [\`${this.credentials.username}\`]** mất kết nối. Đang chờ reconnect sau ${waitLabel}...`);
       }
-      this.currentHostIndex = (this.currentHostIndex + 1) % this.hosts.length;
+      if (!isFastReconnect) {
+        this.currentHostIndex = (this.currentHostIndex + 1) % this.hosts.length;
+      }
       
       if (this.statsPromiseReject) {
         this.statsPromiseReject(new Error('Bot bị ngắt kết nối đột ngột trong lúc lấy dữ liệu.'));
         this.cleanupStatsState();
       }
 
-      this.scheduleReconnect(reconnectDelayMs);
+      this.scheduleReconnect(reconnectDelayMs, isFastReconnect);
     });
 
-    this.bot.once('spawn', () => {
+    botRef.once('spawn', () => {
+      if (this.bot !== botRef) return;
       this.isBotOnline = true;
       this.isReady = false;
+      this.consecutiveProxyErrors = 0;
+      this.lastProxyError = '';
       this.setPhysicsEnabled(true, 'Spawn vào sảnh KingMC');
-      console.log(`[MC-Bot] Đã spawn vào server thành công! Bắt đầu kịch bản AFK.`);
+      console.log(`[MC-Bot] Đã spawn vào server thành công${this.proxyConfig ? ` (Proxy: ${this.proxyConfig.maskedUrl})` : ''}! Bắt đầu kịch bản AFK.`);
 
       // Quét toàn bộ người chơi hiện có trong Tablist khi vừa spawn
       try {
@@ -694,9 +878,10 @@ class PersistentBot extends EventEmitter {
         this.isIpLimited = true;
         this.emit('ipLimitDetected', { 
           username: this.credentials.username, 
-          reason: cleanMsg 
+          reason: cleanMsg,
+          proxy: this.proxyConfig
         });
-        this.emit('notifyAdmin', `🚨 **Worker [\`${this.credentials.username}\`]** đạt giới hạn đăng ký IP KingMC: \`${cleanMsg}\``);
+        this.emit('notifyAdmin', `🚨 **Worker [\`${this.credentials.username}\`]** đạt giới hạn đăng ký IP KingMC: \`${cleanMsg}\`${this.proxyConfig ? `\n🌐 Proxy: \`${this.proxyConfig.maskedUrl}\`` : ''}`);
         if (this.bot) this.bot.end('Reconnecting due to IP Limit');
         return;
       }
@@ -1010,17 +1195,19 @@ class PersistentBot extends EventEmitter {
     });
   }
 
-  scheduleReconnect(delay = 10000) {
+  scheduleReconnect(delay = 10000, forceDelay = false) {
     this.clearAllTimers();
     this.isReady = false;
     if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
     
-    if (this.isMaintenanceKick) {
-      delay = Math.max(delay, 10 * 60 * 1000);
-      console.warn(`[MC-Bot] 🛠️ Máy chủ đang bảo trì, tạm hoãn reconnect trong ${Math.round(delay / 60000)} phút...`);
-    } else if (this.isIpLimited) {
-      console.warn(`[MC-Bot] 🛑 Bot đang bị giới hạn IP, tạm hoãn reconnect dồn dập (chờ 60s để Render tạo container mới)...`);
-      delay = 60000;
+    if (!forceDelay) {
+      if (this.isMaintenanceKick) {
+        delay = Math.max(delay, 10 * 60 * 1000);
+        console.warn(`[MC-Bot] 🛠️ Máy chủ đang bảo trì, tạm hoãn reconnect trong ${Math.round(delay / 60000)} phút...`);
+      } else if (this.isIpLimited) {
+        console.warn(`[MC-Bot] 🛑 Bot đang bị giới hạn IP, tạm hoãn reconnect dồn dập (chờ 60s để xoay IP/container mới)...`);
+        delay = 60000;
+      }
     }
 
     this.reconnectTimeout = setTimeout(() => {

@@ -8,6 +8,8 @@ const http = require('http');
 const https = require('https');
 const { URL } = require('url');
 const { getWorkerModel, isMongoAvailable } = require('./helpers/mongoHelper');
+const proxyManager = require('./helpers/proxyManager');
+const { getProxySignature } = require('./helpers/proxyHelper');
 
 class QueueDispatcher {
   constructor() {
@@ -37,6 +39,9 @@ class QueueDispatcher {
     this.satelliteWorkers = new Map();       // workerId -> thông tin vệ tinh
     this.satellitePollWaiters = new Map();   // workerId -> { resolve, timer } (Long-Polling)
     this.satellitePendingTasks = new Map();  // taskId -> { workerId, action, player, timeoutMs, resolve, reject, timer, delivered }
+
+    // Theo dõi trạng thái Proxy báo cáo về từ các Remote Worker (/health)
+    this.remoteWorkerReportedProxy = new Map(); // workerId -> proxyInfo
 
     // Khởi chạy vòng lặp kiểm tra sức khỏe Worker định kỳ
     this.healthMonitorTimer = null;
@@ -99,6 +104,8 @@ class QueueDispatcher {
       console.warn('[QueueDispatcher] Lỗi khi nạp Worker từ MongoDB:', e.message);
     } finally {
       this.isInitialized = true;
+      await proxyManager.init().catch(err => console.warn('[QueueDispatcher] Lỗi khởi tạo ProxyManager:', err.message));
+      this.syncAllWorkersProxy('Khởi động hệ thống').catch(() => {});
       this.startHealthMonitor();
     }
   }
@@ -254,6 +261,7 @@ class QueueDispatcher {
       const sat = this.satelliteWorkers.get(satKey) || this.satelliteWorkers.get(String(id));
       if (!sat) throw new Error('Không tìm thấy Satellite Worker để xóa.');
       this.satelliteWorkers.delete(sat.workerId);
+      proxyManager.removeWorkerAssignment(`sat_${sat.workerId}`);
       return sat;
     }
 
@@ -261,12 +269,16 @@ class QueueDispatcher {
       const Worker = getWorkerModel();
       const deleted = await Worker.findByIdAndDelete(id);
       if (!deleted) throw new Error('Không tìm thấy Worker để xóa.');
+      this.remoteWorkerReportedProxy.delete(String(deleted._id));
+      proxyManager.removeWorkerAssignment(String(deleted._id));
       await this.getAllWorkers();
       return deleted;
     } else {
       const idx = this.cachedWorkers.findIndex(w => String(w._id) === String(id));
       if (idx === -1) throw new Error('Không tìm thấy Worker để xóa.');
       const removed = this.cachedWorkers.splice(idx, 1);
+      this.remoteWorkerReportedProxy.delete(String(id));
+      proxyManager.removeWorkerAssignment(String(id));
       return removed[0];
     }
   }
@@ -312,6 +324,14 @@ class QueueDispatcher {
           status = 'busy';
         }
         botUsername = health.username || '';
+
+        // Lưu thông tin proxy mà Remote Worker báo cáo về và tự đồng bộ nếu bị lệch cấu hình từ Master
+        const workerKey = String(worker._id);
+        this.remoteWorkerReportedProxy.set(workerKey, health.proxy || null);
+        const expectedCfg = proxyManager.getProxyForWorker(workerKey, { name: worker.name || worker.url, type: 'remote' });
+        if (expectedCfg.managed && this.isReportedProxyOutOfSync(health.proxy, expectedCfg.proxy)) {
+          this.pushProxyToRemoteWorker(worker, expectedCfg, 'Tự đồng bộ Proxy qua HealthCheck').catch(() => {});
+        }
       } else {
         lastError = 'Không phản hồi đúng cấu trúc /health';
       }
@@ -753,8 +773,10 @@ class QueueDispatcher {
 
     // 1. Quét Local Worker (nếu có)
     if (this.localBot) {
+      const localAssign = proxyManager.getWorkerAssignmentInfo('local', { name: 'Local Worker', type: 'local' });
       list.push({
         id: 'local',
+        workerKey: 'local',
         type: 'local',
         name: 'Local Worker',
         url: 'local',
@@ -764,15 +786,20 @@ class QueueDispatcher {
         busy: !this.localBot.isReady || !!this.localBot.targetPlayer || this.busyWorkers.has('local'),
         isActive: true,
         latency: 0,
-        targetPlayer: this.localBot.targetPlayer || null
+        targetPlayer: this.localBot.targetPlayer || null,
+        proxy: this.localBot.getProxyInfo ? this.localBot.getProxyInfo() : null,
+        proxyAssignment: localAssign
       });
     }
 
     // 2. Quét Remote Workers từ danh sách đã nạp (Render)
     const workers = await this.getAllWorkers();
     for (const w of workers) {
+      const wKey = String(w._id);
+      const remoteAssign = proxyManager.getWorkerAssignmentInfo(wKey, { name: w.name || w.url, type: 'remote' });
       list.push({
-        id: w._id,
+        id: wKey,
+        workerKey: wKey,
         type: 'remote',
         name: w.name || w.url,
         url: w.url,
@@ -784,7 +811,9 @@ class QueueDispatcher {
         isActive: w.isActive !== false,
         latency: w.latency >= 0 ? w.latency : -1,
         lastHeartbeat: w.lastHeartbeat,
-        lastError: w.lastError || ''
+        lastError: w.lastError || '',
+        proxy: this.remoteWorkerReportedProxy.get(wKey) || null,
+        proxyAssignment: remoteAssign
       });
     }
 
@@ -792,10 +821,12 @@ class QueueDispatcher {
     const now = Date.now();
     for (const [workerId, sat] of this.satelliteWorkers.entries()) {
       const satUrl = sat.url || `satellite://${workerId}`;
+      const satKey = `sat_${workerId}`;
       const lastSeenMs = sat.lastHeartbeat ? now - new Date(sat.lastHeartbeat).getTime() : Infinity;
       const isHeartbeatFresh = lastSeenMs < 45000;
       const isAlive = isHeartbeatFresh && sat.online;
       const isBusy = !sat.ready || sat.busy || this.busyWorkers.has(satUrl);
+      const satAssign = proxyManager.getWorkerAssignmentInfo(satKey, { name: sat.name || `Wispbyte-${workerId}`, type: 'satellite' });
 
       let lastErrorStr = '';
       if (!isHeartbeatFresh) {
@@ -805,7 +836,8 @@ class QueueDispatcher {
       }
 
       list.push({
-        id: `sat_${workerId}`,
+        id: satKey,
+        workerKey: satKey,
         workerId,
         type: 'satellite',
         name: sat.name || `Wispbyte-${workerId}`,
@@ -819,7 +851,9 @@ class QueueDispatcher {
         latency: isHeartbeatFresh ? (sat.latency || 15) : -1,
         targetPlayer: sat.targetPlayer || null,
         lastHeartbeat: sat.lastHeartbeat,
-        lastError: lastErrorStr
+        lastError: lastErrorStr,
+        proxy: sat.proxy || null,
+        proxyAssignment: satAssign
       });
     }
 
@@ -838,6 +872,7 @@ class QueueDispatcher {
 
     const existing = this.satelliteWorkers.get(workerId) || {};
     const satUrl = `satellite://${workerId}`;
+    const satKey = `sat_${workerId}`;
     const updatedSat = {
       ...existing,
       workerId,
@@ -848,19 +883,47 @@ class QueueDispatcher {
       ready: Boolean(payload.ready),
       busy: Boolean(payload.busy),
       targetPlayer: payload.targetPlayer || null,
+      proxy: payload.proxy !== undefined ? payload.proxy : (existing.proxy || null),
       isActive: existing.isActive !== undefined ? existing.isActive : true,
       lastHeartbeat: new Date(),
       latency: payload.latency || 15
     };
     this.satelliteWorkers.set(workerId, updatedSat);
 
-    // 1. Nếu có lệnh hệ thống đang chờ (VD: restart từ Admin/Dashboard)
+    // Lấy cấu hình Proxy được phân phối cho Satellite Worker này
+    const proxyConfig = proxyManager.getProxyForWorker(satKey, {
+      name: updatedSat.name,
+      type: 'satellite'
+    });
+
+    // 1. Nếu có lệnh cập nhật Proxy đang chờ đẩy xuống ngay
+    if (updatedSat.pendingProxyConfig) {
+      const pendingProxy = updatedSat.pendingProxyConfig;
+      delete updatedSat.pendingProxyConfig;
+      return Promise.resolve({
+        success: true,
+        command: 'update_proxy',
+        proxyConfig: pendingProxy
+      });
+    }
+
+    // 1b. Tự phát hiện Satellite đang chạy sai Proxy so với phân phối của Master -> trả lệnh update_proxy ngay
+    if (proxyConfig.managed && this.isReportedProxyOutOfSync(payload.proxy, proxyConfig.proxy)) {
+      return Promise.resolve({
+        success: true,
+        command: 'update_proxy',
+        proxyConfig: { ...proxyConfig, reason: 'Đồng bộ phân phối Proxy từ Master' }
+      });
+    }
+
+    // 1c. Nếu có lệnh hệ thống đang chờ (VD: restart từ Admin/Dashboard)
     if (updatedSat.pendingCommand) {
       const cmd = updatedSat.pendingCommand;
       delete updatedSat.pendingCommand;
       return Promise.resolve({
         success: true,
-        command: cmd
+        command: cmd,
+        proxyConfig
       });
     }
 
@@ -870,6 +933,7 @@ class QueueDispatcher {
         task.delivered = true;
         return Promise.resolve({
           success: true,
+          proxyConfig,
           task: {
             taskId,
             action: task.action,
@@ -887,21 +951,21 @@ class QueueDispatcher {
 
     // Nếu vệ tinh đang bận hoặc chưa sẵn sàng -> trả về ngay không giữ Long-Poll
     if (!updatedSat.online || !updatedSat.ready || updatedSat.busy || waitMs <= 0) {
-      return Promise.resolve({ success: true, task: null });
+      return Promise.resolve({ success: true, task: null, proxyConfig });
     }
 
     // 3. Long-Polling: Giữ kết nối chờ lệnh mới để đạt tốc độ phản hồi 0ms
     const prevWaiter = this.satellitePollWaiters.get(workerId);
     if (prevWaiter) {
       clearTimeout(prevWaiter.timer);
-      prevWaiter.resolve({ success: true, task: null });
+      prevWaiter.resolve({ success: true, task: null, proxyConfig });
       this.satellitePollWaiters.delete(workerId);
     }
 
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.satellitePollWaiters.delete(workerId);
-        resolve({ success: true, task: null });
+        resolve({ success: true, task: null, proxyConfig });
       }, waitMs);
 
       this.satellitePollWaiters.set(workerId, { resolve, timer });
@@ -1120,6 +1184,280 @@ class QueueDispatcher {
     }
 
     return results;
+  }
+
+  /**
+   * Kiểm tra xem Proxy mà Worker báo cáo về (/health hoặc /api/satellite/poll)
+   * có bị lệch so với Proxy được Master phân phối hay không
+   */
+  isReportedProxyOutOfSync(reportedProxy, expectedProxy) {
+    if (!expectedProxy) {
+      return Boolean(reportedProxy && reportedProxy.enabled);
+    }
+    if (!reportedProxy || !reportedProxy.enabled) {
+      return true;
+    }
+    if (expectedProxy.id && reportedProxy.id && String(expectedProxy.id) === String(reportedProxy.id)) {
+      return false;
+    }
+    return (
+      String(reportedProxy.protocol || '').toLowerCase() !== String(expectedProxy.protocol || '').toLowerCase() ||
+      String(reportedProxy.host || '').toLowerCase() !== String(expectedProxy.host || '').toLowerCase() ||
+      parseInt(reportedProxy.port, 10) !== parseInt(expectedProxy.port, 10)
+    );
+  }
+
+  /**
+   * Tra cứu Worker theo workerKey / id / workerId / url / tên
+   */
+  async resolveWorkerTarget(identifier) {
+    const raw = String(identifier || '').trim();
+    if (!raw) return null;
+    const lower = raw.toLowerCase();
+
+    if (lower === 'local' && this.localBot) {
+      return {
+        workerKey: 'local',
+        type: 'local',
+        name: 'Local Worker'
+      };
+    }
+
+    // Kiểm tra Satellite Workers
+    const cleanSatId = raw.replace(/^sat_/i, '');
+    if (this.satelliteWorkers.has(cleanSatId)) {
+      const sat = this.satelliteWorkers.get(cleanSatId);
+      return {
+        workerKey: `sat_${sat.workerId}`,
+        workerId: sat.workerId,
+        type: 'satellite',
+        name: sat.name || `Wispbyte-${sat.workerId}`,
+        sat
+      };
+    }
+    for (const [wId, sat] of this.satelliteWorkers.entries()) {
+      if ((sat.name || '').toLowerCase() === lower || `sat_${wId}`.toLowerCase() === lower) {
+        return {
+          workerKey: `sat_${wId}`,
+          workerId: wId,
+          type: 'satellite',
+          name: sat.name || `Wispbyte-${wId}`,
+          sat
+        };
+      }
+    }
+
+    // Kiểm tra Remote Workers
+    const workers = await this.getAllWorkers();
+    const cleanUrlInput = raw.replace(/\/+$/, '').toLowerCase();
+    for (const w of workers) {
+      const wId = String(w._id);
+      const wUrl = String(w.url || '').replace(/\/+$/, '').toLowerCase();
+      if (
+        wId === raw ||
+        wId.toLowerCase() === lower ||
+        wUrl === cleanUrlInput ||
+        (w.name || '').toLowerCase() === lower
+      ) {
+        return {
+          workerKey: wId,
+          type: 'remote',
+          name: w.name || w.url,
+          url: w.url,
+          secret: w.secret || this.workerSecret,
+          worker: w
+        };
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Đẩy cấu hình Proxy tới 1 Remote Worker (Render) qua POST /api/proxy
+   */
+  pushProxyToRemoteWorker(worker, proxyConfig, reason = 'Đồng bộ Proxy từ Master') {
+    return new Promise((resolve, reject) => {
+      try {
+        const url = new URL('/api/proxy', worker.url);
+        const transport = url.protocol === 'https:' ? https : http;
+        const postData = JSON.stringify({
+          managed: Boolean(proxyConfig?.managed),
+          mode: proxyConfig?.mode || 'off',
+          proxy: proxyConfig?.proxy || null,
+          reason
+        });
+
+        const options = {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(postData),
+            'x-worker-secret': worker.secret || this.workerSecret
+          },
+          timeout: 7000
+        };
+
+        const req = transport.request(url.href, options, (res) => {
+          let rawData = '';
+          res.on('data', chunk => rawData += chunk);
+          res.on('end', () => {
+            try {
+              const parsed = JSON.parse(rawData || '{}');
+              if (res.statusCode === 200 && parsed.success) {
+                if (parsed.proxy) {
+                  this.remoteWorkerReportedProxy.set(String(worker._id), parsed.proxy);
+                }
+                resolve(parsed);
+              } else {
+                reject(new Error(parsed.error || `HTTP ${res.statusCode}`));
+              }
+            } catch (e) {
+              reject(new Error(`Lỗi parse phản hồi /api/proxy: ${e.message}`));
+            }
+          });
+        });
+
+        req.on('error', (err) => reject(new Error(`Lỗi gửi Proxy tới ${worker.url}: ${err.message}`)));
+        req.on('timeout', () => {
+          req.destroy();
+          reject(new Error(`Timeout gửi Proxy tới ${worker.url}`));
+        });
+
+        req.write(postData);
+        req.end();
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  /**
+   * Đẩy cấu hình Proxy tới 1 Worker bất kỳ (Local / Satellite / Remote)
+   */
+  async pushProxyToWorker(identifier, proxyConfigOverride = null, reason = 'Đồng bộ Proxy từ Master') {
+    const target = await this.resolveWorkerTarget(identifier);
+    if (!target) {
+      return { success: false, workerKey: String(identifier), error: 'Không tìm thấy Worker' };
+    }
+
+    const proxyConfig = proxyConfigOverride || proxyManager.getProxyForWorker(target.workerKey, {
+      name: target.name,
+      type: target.type
+    });
+
+    if (target.type === 'local') {
+      if (!this.localBot) {
+        return { success: false, workerKey: 'local', error: 'Không có Local Worker' };
+      }
+      if (proxyConfig.managed || proxyConfig.proxy) {
+        const changed = this.localBot.setProxy(proxyConfig.proxy || null, { reconnect: true, reason });
+        return { success: true, workerKey: 'local', name: target.name, changed, proxyConfig };
+      }
+      return { success: true, workerKey: 'local', name: target.name, changed: false, proxyConfig };
+    }
+
+    if (target.type === 'satellite') {
+      const sat = this.satelliteWorkers.get(target.workerId);
+      if (!sat) return { success: false, workerKey: target.workerKey, error: 'Satellite Worker không còn kết nối' };
+
+      const payloadCfg = { ...proxyConfig, reason };
+      const waiter = this.satellitePollWaiters.get(target.workerId);
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        this.satellitePollWaiters.delete(target.workerId);
+        delete sat.pendingProxyConfig;
+        waiter.resolve({
+          success: true,
+          command: 'update_proxy',
+          proxyConfig: payloadCfg
+        });
+      } else {
+        sat.pendingProxyConfig = payloadCfg;
+      }
+
+      return { success: true, workerKey: target.workerKey, name: target.name, pushedImmediate: Boolean(waiter), proxyConfig };
+    }
+
+    // Remote Render Worker
+    try {
+      const res = await this.pushProxyToRemoteWorker(target.worker, proxyConfig, reason);
+      return { success: true, workerKey: target.workerKey, name: target.name, changed: Boolean(res.changed), proxyConfig };
+    } catch (err) {
+      return { success: false, workerKey: target.workerKey, name: target.name, error: err.message, proxyConfig };
+    }
+  }
+
+  /**
+   * Đồng bộ cấu hình Proxy tới toàn bộ Workers đang hoạt động (Local + Remote + Satellite)
+   */
+  async syncAllWorkersProxy(reason = 'Đồng bộ cấu hình Proxy') {
+    const targets = [];
+
+    if (this.localBot) {
+      targets.push({ workerKey: 'local', name: 'Local Worker', type: 'local' });
+    }
+
+    const remoteWorkers = await this.getAllWorkers();
+    for (const w of remoteWorkers) {
+      if (w.isActive === false) continue;
+      targets.push({ workerKey: String(w._id), name: w.name || w.url, type: 'remote' });
+    }
+
+    const now = Date.now();
+    for (const [wId, sat] of this.satelliteWorkers.entries()) {
+      if (sat.isActive === false) continue;
+      const lastSeenMs = sat.lastHeartbeat ? now - new Date(sat.lastHeartbeat).getTime() : Infinity;
+      if (lastSeenMs < 120000) {
+        targets.push({ workerKey: `sat_${wId}`, name: sat.name || `Wispbyte-${wId}`, type: 'satellite' });
+      }
+    }
+
+    const settled = await Promise.all(
+      targets.map(t => this.pushProxyToWorker(t.workerKey, null, reason).catch(err => ({
+        success: false,
+        workerKey: t.workerKey,
+        name: t.name,
+        error: err.message
+      })))
+    );
+
+    const syncedCount = settled.filter(r => r.success).length;
+    return {
+      total: targets.length,
+      syncedCount,
+      failedCount: targets.length - syncedCount,
+      details: settled
+    };
+  }
+
+  /**
+   * Phân phối lại đều toàn bộ Proxy trong Pool cho tất cả Workers đang hoạt động rồi đồng bộ ngay
+   */
+  async rebalanceAllWorkersProxy(reason = 'Phân phối lại Proxy') {
+    const activeWorkers = [];
+
+    if (this.localBot) {
+      activeWorkers.push({ workerKey: 'local', name: 'Local Worker', type: 'local' });
+    }
+
+    const remoteWorkers = await this.getAllWorkers();
+    for (const w of remoteWorkers) {
+      if (w.isActive === false) continue;
+      activeWorkers.push({ workerKey: String(w._id), name: w.name || w.url, type: 'remote' });
+    }
+
+    const now = Date.now();
+    for (const [wId, sat] of this.satelliteWorkers.entries()) {
+      if (sat.isActive === false) continue;
+      const lastSeenMs = sat.lastHeartbeat ? now - new Date(sat.lastHeartbeat).getTime() : Infinity;
+      if (lastSeenMs < 120000) {
+        activeWorkers.push({ workerKey: `sat_${wId}`, name: sat.name || `Wispbyte-${wId}`, type: 'satellite' });
+      }
+    }
+
+    proxyManager.rebalanceAll(activeWorkers);
+    return await this.syncAllWorkersProxy(reason);
   }
 }
 

@@ -4,6 +4,7 @@ import Header from './components/Header';
 import LoginModal from './components/LoginModal';
 import OverviewPage from './pages/OverviewPage';
 import WorkersPage from './pages/WorkersPage';
+import ProxiesPage from './pages/ProxiesPage';
 import TrackerPage from './pages/TrackerPage';
 import GuildsPage from './pages/GuildsPage';
 import RenderRotationPage from './pages/RenderRotationPage';
@@ -66,6 +67,11 @@ export default function App() {
           title: 'Quản Lý Worker Node',
           subtitle: 'Giám sát, thêm/xóa và phân phối tải giữa các Minecraft Bot'
         };
+      case 'proxies':
+        return {
+          title: 'Quản Lý Proxy Workers',
+          subtitle: 'Cấu hình Proxy dùng chung hoặc tự động phân phối nhiều Proxy cho các Worker'
+        };
       case 'render':
         return {
           title: 'Quản Lý Render Rotation',
@@ -97,7 +103,9 @@ export default function App() {
     totalTrackers: overviewData?.trackers?.active,
     totalGuilds: overviewData?.guilds?.total,
     mongoConnected: overviewData?.mongoConnected,
-    queueLength: overviewData?.queue?.length
+    queueLength: overviewData?.queue?.length,
+    proxyMode: overviewData?.proxies?.mode || 'off',
+    activeProxies: overviewData?.proxies?.active ?? 0
   };
 
   return (
@@ -134,6 +142,10 @@ export default function App() {
 
           {activeTab === 'workers' && (
             <WorkersPage />
+          )}
+
+          {activeTab === 'proxies' && (
+            <ProxiesPage />
           )}
 
           {activeTab === 'render' && (

@@ -8,10 +8,23 @@ import {
   Database, 
   Radio,
   Layers,
-  RotateCcw
+  RotateCcw,
+  Globe
 } from 'lucide-react';
 
 export default function Sidebar({ activeTab, setActiveTab, onLogout, stats = {} }) {
+  const proxyMode = stats.proxyMode || 'off';
+  const proxyBadge = proxyMode === 'off'
+    ? 'OFF'
+    : proxyMode === 'shared'
+      ? `SHARED`
+      : `POOL ${stats.activeProxies ?? 0}`;
+  const proxyBadgeColor = proxyMode === 'distribute'
+    ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+    : proxyMode === 'shared'
+      ? 'bg-sky-500/10 text-sky-400 border-sky-500/30'
+      : 'bg-slate-800 text-slate-400 border-slate-700';
+
   const navItems = [
     {
       id: 'overview',
@@ -25,6 +38,13 @@ export default function Sidebar({ activeTab, setActiveTab, onLogout, stats = {} 
       icon: Server,
       badge: stats.onlineWorkers !== undefined ? `${stats.onlineWorkers}/${stats.totalWorkers || 0}` : null,
       badgeColor: stats.onlineWorkers > 0 ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30' : 'bg-slate-800 text-slate-400 border-slate-700'
+    },
+    {
+      id: 'proxies',
+      label: 'Quản lý Proxy',
+      icon: Globe,
+      badge: proxyBadge,
+      badgeColor: proxyBadgeColor
     },
     {
       id: 'render',

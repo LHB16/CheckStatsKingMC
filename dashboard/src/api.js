@@ -123,5 +123,42 @@ export const api = {
   triggerManualRotation: (data = {}) => apiFetch('/api/render/rotate-now', {
     method: 'POST',
     body: JSON.stringify(data)
+  }),
+
+  // Proxies
+  getProxies: () => apiFetch('/api/proxies'),
+  addProxies: (payload) => apiFetch('/api/proxies', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  }),
+  saveProxySettings: (settings) => apiFetch('/api/proxies/settings', {
+    method: 'PUT',
+    body: JSON.stringify(settings)
+  }),
+  rebalanceProxies: () => apiFetch('/api/proxies/rebalance', {
+    method: 'POST'
+  }),
+  testAllProxies: () => apiFetch('/api/proxies/test-all', {
+    method: 'POST'
+  }),
+  assignProxyToWorker: (workerKey, proxyId) => apiFetch('/api/proxies/assign', {
+    method: 'POST',
+    body: JSON.stringify({ workerKey, proxyId })
+  }),
+  rotateWorkerProxy: (workerKey) => apiFetch('/api/proxies/rotate-worker', {
+    method: 'POST',
+    body: JSON.stringify({ workerKey })
+  }),
+  deleteProxy: (id) => apiFetch(`/api/proxies/${encodeURIComponent(id)}`, {
+    method: 'DELETE'
+  }),
+  toggleProxy: (id) => apiFetch(`/api/proxies/${encodeURIComponent(id)}/toggle`, {
+    method: 'PUT'
+  }),
+  testProxy: (id) => apiFetch(`/api/proxies/${encodeURIComponent(id)}/test`, {
+    method: 'POST'
+  }),
+  resetProxyStatus: (id) => apiFetch(`/api/proxies/${encodeURIComponent(id)}/reset-status`, {
+    method: 'POST'
   })
 };

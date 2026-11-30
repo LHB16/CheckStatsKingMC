@@ -19,6 +19,7 @@ const renderManager = require('../helpers/renderManager');
 const wispbyteManager = require('../helpers/wispbyteManager');
 const masterElection = require('../helpers/masterElection');
 const configHelper = require('../helpers/configHelper');
+const proxyManager = require('../helpers/proxyManager');
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -235,6 +236,7 @@ async function handleDashboardRequest(req, res, context) {
             guilds: {
               total: guildsCount
             },
+            proxies: proxyManager.getSummary(),
             master: await masterElection.getStatus()
           }
         });
@@ -787,6 +789,239 @@ async function handleDashboardRequest(req, res, context) {
         });
       } catch (err) {
         return sendJson(res, 500, { success: false, error: err.message });
+      }
+    }
+
+    // ==========================================
+    // 8. PROXY MANAGEMENT API ROUTES
+    // ==========================================
+    // GET /api/proxies
+    if (pathname === '/api/proxies' && method === 'GET') {
+      try {
+        const workers = await queueDispatcher.getAllWorkersStatus();
+        const proxies = proxyManager.getAllProxiesSafe();
+        const settings = proxyManager.getSettings();
+        const summary = proxyManager.getSummary();
+        return sendJson(res, 200, {
+          success: true,
+          data: {
+            settings,
+            summary,
+            proxies,
+            workers: workers.map(w => ({
+              id: w.id,
+              workerKey: w.workerKey || w.id,
+              name: w.name,
+              type: w.type,
+              username: w.username,
+              online: w.online,
+              busy: w.busy,
+              isActive: w.isActive,
+              proxy: w.proxy || null,
+              proxyAssignment: w.proxyAssignment || null
+            }))
+          }
+        });
+      } catch (err) {
+        return sendJson(res, 500, { success: false, error: err.message });
+      }
+    }
+
+    // POST /api/proxies (Thêm 1 hoặc nhiều Proxy - hỗ trợ bulk text)
+    if (pathname === '/api/proxies' && method === 'POST') {
+      try {
+        const body = await parseJsonBody(req);
+        const result = await proxyManager.addProxies({
+          rawText: body.rawText || body.proxy || '',
+          proxies: body.proxies || [],
+          defaultProtocol: body.defaultProtocol || 'socks5',
+          label: body.label || ''
+        });
+
+        let syncResult = null;
+        if (proxyManager.getSettings().mode !== 'off') {
+          syncResult = await queueDispatcher.syncAllWorkersProxy('Thêm Proxy mới từ Dashboard');
+        }
+
+        return sendJson(res, 201, {
+          success: true,
+          message: `Đã thêm ${result.addedCount} mới, cập nhật ${result.updatedCount} Proxy${result.invalidCount > 0 ? ` (${result.invalidCount} dòng lỗi định dạng)` : ''}.`,
+          data: { ...result, syncResult }
+        });
+      } catch (err) {
+        return sendJson(res, 400, { success: false, error: err.message });
+      }
+    }
+
+    // PUT / POST /api/proxies/settings (Đổi chế độ off/shared/distribute, sharedProxyId, autoRotateOnError...)
+    if (pathname === '/api/proxies/settings' && (method === 'PUT' || method === 'POST')) {
+      try {
+        const body = await parseJsonBody(req);
+        const updatedSettings = await proxyManager.updateSettings(body);
+        const syncResult = updatedSettings.mode === 'distribute'
+          ? await queueDispatcher.rebalanceAllWorkersProxy('Cập nhật chế độ Distribute từ Dashboard')
+          : await queueDispatcher.syncAllWorkersProxy(`Cập nhật chế độ ${updatedSettings.mode} từ Dashboard`);
+
+        return sendJson(res, 200, {
+          success: true,
+          message: `Đã lưu cấu hình Proxy (${updatedSettings.mode.toUpperCase()}) và đồng bộ tới ${syncResult.syncedCount}/${syncResult.total} Worker!`,
+          data: { settings: updatedSettings, syncResult }
+        });
+      } catch (err) {
+        return sendJson(res, 400, { success: false, error: err.message });
+      }
+    }
+
+    // POST /api/proxies/rebalance (Phân phối lại đều toàn bộ Proxy cho tất cả Workers)
+    if (pathname === '/api/proxies/rebalance' && method === 'POST') {
+      try {
+        const syncResult = await queueDispatcher.rebalanceAllWorkersProxy('Phân phối lại từ Dashboard');
+        return sendJson(res, 200, {
+          success: true,
+          message: `Đã phân phối lại và đồng bộ Proxy cho ${syncResult.syncedCount}/${syncResult.total} Worker!`,
+          data: syncResult
+        });
+      } catch (err) {
+        return sendJson(res, 500, { success: false, error: err.message });
+      }
+    }
+
+    // POST /api/proxies/test-all (Test toàn bộ Proxy đang hoạt động tới KingMC)
+    if (pathname === '/api/proxies/test-all' && method === 'POST') {
+      try {
+        const result = await proxyManager.testAllProxies();
+        return sendJson(res, 200, {
+          success: true,
+          message: `Hoàn tất kiểm tra ${result.total} Proxy: ${result.onlineCount} Online, ${result.deadCount} Lỗi.`,
+          data: result
+        });
+      } catch (err) {
+        return sendJson(res, 500, { success: false, error: err.message });
+      }
+    }
+
+    // POST /api/proxies/assign (Ghim cố định hoặc gỡ ghim Proxy cho 1 Worker)
+    if (pathname === '/api/proxies/assign' && method === 'POST') {
+      try {
+        const body = await parseJsonBody(req);
+        const workerKey = String(body.workerKey || body.workerId || '').trim();
+        if (!workerKey) {
+          return sendJson(res, 400, { success: false, error: 'Vui lòng chọn Worker cần gán Proxy.' });
+        }
+        const target = await queueDispatcher.resolveWorkerTarget(workerKey);
+        const resolvedKey = target ? target.workerKey : workerKey;
+        const proxyConfig = await proxyManager.assignProxyToWorker(
+          resolvedKey,
+          body.proxyId || null,
+          { name: target?.name || resolvedKey, type: target?.type || 'unknown' }
+        );
+        const pushRes = await queueDispatcher.pushProxyToWorker(resolvedKey, proxyConfig, 'Admin gán Proxy từ Dashboard');
+        return sendJson(res, 200, {
+          success: true,
+          message: body.proxyId
+            ? `Đã gán cố định Proxy cho ${target?.name || resolvedKey}!`
+            : `Đã chuyển ${target?.name || resolvedKey} về chế độ phân phối tự động!`,
+          data: { proxyConfig, pushRes }
+        });
+      } catch (err) {
+        return sendJson(res, 400, { success: false, error: err.message });
+      }
+    }
+
+    // POST /api/proxies/rotate-worker (Xoay sang Proxy dự phòng khác cho 1 Worker)
+    if (pathname === '/api/proxies/rotate-worker' && method === 'POST') {
+      try {
+        const body = await parseJsonBody(req);
+        const workerKey = String(body.workerKey || body.workerId || '').trim();
+        if (!workerKey) {
+          return sendJson(res, 400, { success: false, error: 'Thiếu workerKey để xoay Proxy.' });
+        }
+        const target = await queueDispatcher.resolveWorkerTarget(workerKey);
+        const resolvedKey = target ? target.workerKey : workerKey;
+        const rotRes = await proxyManager.rotateWorkerProxy(resolvedKey, 'Xoay Proxy thủ công từ Dashboard', {
+          name: target?.name || resolvedKey,
+          type: target?.type || 'unknown'
+        });
+        const pushRes = await queueDispatcher.pushProxyToWorker(resolvedKey, rotRes.proxyConfig, 'Xoay Proxy từ Dashboard');
+        if (rotRes.rotated && proxyManager.getSettings().mode === 'shared') {
+          queueDispatcher.syncAllWorkersProxy('Xoay Shared Proxy từ Dashboard').catch(() => {});
+        }
+        return sendJson(res, 200, {
+          success: true,
+          message: rotRes.rotated
+            ? `Đã xoay Proxy cho ${target?.name || resolvedKey} ➔ ${rotRes.nextProxy?.maskedUrl || 'N/A'}`
+            : `Không tìm thấy Proxy dự phòng khác khả dụng để xoay cho ${target?.name || resolvedKey}.`,
+          data: { ...rotRes, pushRes }
+        });
+      } catch (err) {
+        return sendJson(res, 400, { success: false, error: err.message });
+      }
+    }
+
+    // Các route /api/proxies/:id/...
+    const proxySubMatch = pathname.match(/^\/api\/proxies\/([^/]+)(?:\/([^/]+))?$/);
+    if (proxySubMatch) {
+      const proxyId = decodeURIComponent(proxySubMatch[1]);
+      const action = proxySubMatch[2];
+
+      // DELETE /api/proxies/:id
+      if (!action && method === 'DELETE') {
+        try {
+          const removed = await proxyManager.removeProxy(proxyId);
+          const syncResult = await queueDispatcher.syncAllWorkersProxy('Xóa Proxy từ Dashboard');
+          return sendJson(res, 200, {
+            success: true,
+            message: `Đã xóa Proxy ${removed.maskedUrl}.`,
+            data: { removed, syncResult }
+          });
+        } catch (err) {
+          return sendJson(res, 400, { success: false, error: err.message });
+        }
+      }
+
+      // PUT / POST /api/proxies/:id/toggle
+      if (action === 'toggle' && (method === 'PUT' || method === 'POST')) {
+        try {
+          const updated = await proxyManager.toggleProxyActive(proxyId);
+          const syncResult = await queueDispatcher.syncAllWorkersProxy('Bật/Tắt Proxy từ Dashboard');
+          return sendJson(res, 200, {
+            success: true,
+            message: `Đã ${updated.isActive ? 'kích hoạt' : 'tạm dừng'} Proxy ${updated.maskedUrl}.`,
+            data: { proxy: updated, syncResult }
+          });
+        } catch (err) {
+          return sendJson(res, 400, { success: false, error: err.message });
+        }
+      }
+
+      // POST /api/proxies/:id/test
+      if (action === 'test' && method === 'POST') {
+        try {
+          const result = await proxyManager.testProxy(proxyId);
+          return sendJson(res, 200, {
+            success: true,
+            message: result.success
+              ? `Proxy hoạt động tốt (${result.latency} ms)`
+              : `Proxy lỗi: ${result.error}`,
+            data: result
+          });
+        } catch (err) {
+          return sendJson(res, 400, { success: false, error: err.message });
+        }
+      }
+
+      // POST /api/proxies/:id/reset-status
+      if (action === 'reset-status' && method === 'POST') {
+        try {
+          const updated = await proxyManager.resetProxyStatus(proxyId);
+          return sendJson(res, 200, {
+            success: true,
+            message: `Đã đặt lại trạng thái & xóa cooldown cho ${updated.maskedUrl}.`,
+            data: updated
+          });
+        } catch (err) {
+          return sendJson(res, 400, { success: false, error: err.message });
+        }
       }
     }
 

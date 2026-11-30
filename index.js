@@ -36,6 +36,7 @@ try {
 const PersistentBot = require('./mc-bot');
 const skinHelper = require('./helpers/skinHelper');
 const { connectMongo, isMongoAvailable, getSystemConfig, setSystemConfig } = require('./helpers/mongoHelper');
+const { parseProxyList, parseProxyString } = require('./helpers/proxyHelper');
 
 // Tự động nhận diện môi trường Wispbyte (/home/container)
 const IS_WISPBYTE_CONTAINER = fs.existsSync('/home/container') || process.env.IS_WISPBYTE === 'true';
@@ -122,7 +123,7 @@ let Client, GatewayIntentBits, Partials;
 let QueueDispatcher, CommandHandler, handleReportButtons, sendBanAlert, configHelper;
 let handleAiChatMessage, handleMathMessage, isMathExpression, trackerHelper;
 let handleTrackerButtons, buildTrackerOverviewMessage, handlePaginationButtons;
-let getCustomEmoji, handleDashboardRequest, syncDiscordGuilds, renderManager, wispbyteManager, botHostingManager, masterElection, itemHelper;
+let getCustomEmoji, handleDashboardRequest, syncDiscordGuilds, renderManager, wispbyteManager, botHostingManager, masterElection, itemHelper, proxyManager;
 
 if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
   ({ Client, GatewayIntentBits, Partials } = require('discord.js'));
@@ -142,6 +143,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
   botHostingManager = require('./helpers/botHostingManager');
   masterElection = require('./helpers/masterElection');
   itemHelper = require('./helpers/itemHelper');
+  proxyManager = require('./helpers/proxyManager');
 }
 
 // Cấu hình định danh Vệ tinh (Satellite Worker cho Wispbyte)
@@ -270,6 +272,146 @@ function loadSavedBotCredentials() {
 // 1. Khởi tạo Local Minecraft Bot (Nếu ở chế độ 'worker' hoặc 'standalone')
 let localMcBot = null;
 let hasInitialSavedCreds = false;
+let isProxyManagedByMaster = false;
+const envFallbackProxies = parseProxyList(
+  [process.env.MC_PROXY || '', process.env.MC_PROXIES || ''].filter(Boolean).join('\n'),
+  process.env.MC_PROXY_PROTOCOL || 'socks5'
+).valid;
+let envFallbackProxyIndex = 0;
+
+function applyMasterProxyConfig(proxyConfig, reason = '') {
+  if (!localMcBot || !proxyConfig) return false;
+  if (proxyConfig.managed) {
+    isProxyManagedByMaster = true;
+    return localMcBot.setProxy(proxyConfig.proxy || null, {
+      reconnect: true,
+      reason: reason || `Chế độ ${String(proxyConfig.mode || 'off').toUpperCase()} từ Master`
+    });
+  }
+  if (!isProxyManagedByMaster && proxyConfig.proxy) {
+    return localMcBot.setProxy(proxyConfig.proxy, {
+      reconnect: true,
+      reason: reason || 'Đồng bộ Proxy từ Master'
+    });
+  }
+  return false;
+}
+
+let lastProxyIssueReportAt = 0;
+async function reportProxyIssueAndRotate(type, reason) {
+  if (!localMcBot) return { rotated: false };
+
+  const now = Date.now();
+  if (type === 'proxy_error' && now - lastProxyIssueReportAt < 8000) {
+    return { rotated: false, throttled: true };
+  }
+  lastProxyIssueReportAt = now;
+
+  const currentProxyId = localMcBot.proxyConfig?.id || localMcBot.proxyConfig?.proxyKey || null;
+
+  // A. Chế độ Standalone: Xử lý trực tiếp qua proxyManager nội bộ
+  if (BOT_ROLE === 'standalone' && proxyManager) {
+    try {
+      const res = await proxyManager.reportWorkerProxyIssue('local', {
+        proxyId: currentProxyId,
+        reason,
+        type,
+        meta: { name: 'Local Worker', type: 'local' }
+      });
+      if (res.rotated && res.nextProxy) {
+        localMcBot.setProxy(res.nextProxy, {
+          reconnect: true,
+          reason: `Auto-Rotate (${type})`
+        });
+        if (proxyManager.getSettings().mode === 'shared' && queueDispatcher) {
+          queueDispatcher.syncAllWorkersProxy(`Auto-Rotate Shared (${type})`).catch(() => {});
+        }
+        localMcBot.emit('notifyAdmin', `🔄 **[Auto-Rotate Proxy]** Local Worker vừa tự động đổi Proxy do \`${type}\` (${reason}):\n• Proxy mới: \`${res.nextProxy.maskedUrl}\``);
+        return { rotated: true, nextProxy: res.nextProxy };
+      }
+      return { rotated: false };
+    } catch (err) {
+      console.warn(`[Proxy-AutoRotate] Lỗi xoay Proxy Local: ${err.message}`);
+      return { rotated: false };
+    }
+  }
+
+  // B. Chế độ Worker (Satellite hoặc Remote Render): Báo về Master để lấy Proxy mới
+  if (BOT_ROLE === 'worker') {
+    const masterUrl = await getEffectiveMasterUrl();
+    if (masterUrl && masterUrl.startsWith('http')) {
+      try {
+        const targetUrl = new URL('/api/worker-proxy-issue', masterUrl).href;
+        const res = await fetch(targetUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-worker-secret': WORKER_SECRET || ''
+          },
+          body: JSON.stringify({
+            workerId: SATELLITE_MODE ? `sat_${SATELLITE_WORKER_ID}` : (process.env.WORKER_ID || ''),
+            workerUrl: process.env.RENDER_EXTERNAL_URL || process.env.WORKER_URL || '',
+            name: SATELLITE_MODE ? SATELLITE_WORKER_NAME : (process.env.RENDER_SERVICE_NAME || SATELLITE_WORKER_NAME),
+            isSatellite: SATELLITE_MODE,
+            proxyId: currentProxyId,
+            type,
+            reason
+          }),
+          signal: AbortSignal.timeout(8000)
+        });
+        if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          if (data.proxyConfig) {
+            applyMasterProxyConfig(data.proxyConfig, `Auto-Rotate (${type})`);
+          }
+          if (data.rotated) {
+            console.log(`[Worker] 🔄 Master đã tự động cấp Proxy mới: [${data.nextProxy?.maskedUrl || 'N/A'}]`);
+            return { rotated: true, nextProxy: data.nextProxy };
+          }
+        }
+      } catch (err) {
+        console.warn(`[Worker] ⚠️ Không thể báo lỗi Proxy về Master: ${err.message}`);
+      }
+    }
+
+    // Fallback: Nếu không do Master quản lý và Worker có sẵn nhiều Proxy trong .env -> tự xoay cục bộ
+    if (!isProxyManagedByMaster && envFallbackProxies.length > 1) {
+      envFallbackProxyIndex = (envFallbackProxyIndex + 1) % envFallbackProxies.length;
+      const nextEnvProxy = envFallbackProxies[envFallbackProxyIndex];
+      localMcBot.setProxy(nextEnvProxy, { reconnect: true, reason: `Env Auto-Rotate (${type})` });
+      return { rotated: true, nextProxy: nextEnvProxy };
+    }
+  }
+
+  return { rotated: false };
+}
+
+async function pullInitialProxyFromMaster() {
+  if (BOT_ROLE !== 'worker' || SATELLITE_MODE || !localMcBot) return;
+  try {
+    const masterUrl = await getEffectiveMasterUrl();
+    if (!masterUrl || !masterUrl.startsWith('http')) return;
+    const workerUrl = process.env.RENDER_EXTERNAL_URL || process.env.WORKER_URL || '';
+    const workerId = process.env.WORKER_ID || '';
+    const q = new URL('/api/worker/proxy-config', masterUrl);
+    if (workerUrl) q.searchParams.set('workerUrl', workerUrl);
+    if (workerId) q.searchParams.set('workerId', workerId);
+    const res = await fetch(q.href, {
+      method: 'GET',
+      headers: { 'x-worker-secret': WORKER_SECRET || '' },
+      signal: AbortSignal.timeout(6000)
+    });
+    if (res.ok) {
+      const data = await res.json().catch(() => ({}));
+      if (data && data.proxyConfig) {
+        applyMasterProxyConfig(data.proxyConfig, 'Đồng bộ Proxy ban đầu từ Master');
+      }
+    }
+  } catch (err) {
+    console.warn(`[Worker] ⚠️ Không thể đồng bộ Proxy ban đầu từ Master: ${err.message}`);
+  }
+}
+
 if (BOT_ROLE === 'worker' || BOT_ROLE === 'standalone') {
   const savedCreds = loadSavedBotCredentials();
   hasInitialSavedCreds = Boolean(savedCreds);
@@ -291,7 +433,20 @@ if (BOT_ROLE === 'worker' || BOT_ROLE === 'standalone') {
     saveBotCredentials(credentials, false);
   }
 
-  localMcBot = new PersistentBot(credentials, MC_SERVER_HOSTS, MC_SERVER_PORT);
+  const initialEnvProxy = envFallbackProxies.length > 0 ? envFallbackProxies[0] : null;
+  if (initialEnvProxy) {
+    console.log(`[Worker] 🌐 Khởi tạo Proxy mặc định từ .env: [${initialEnvProxy.maskedUrl}] (Tổng ${envFallbackProxies.length} proxy dự phòng)`);
+  }
+
+  localMcBot = new PersistentBot(credentials, MC_SERVER_HOSTS, MC_SERVER_PORT, initialEnvProxy);
+
+  // Tự động xoay Proxy khi kết nối Proxy lỗi liên tiếp (>= 2 lần)
+  localMcBot.on('proxyError', async ({ proxy, error, consecutiveErrors }) => {
+    if (consecutiveErrors >= 2) {
+      console.warn(`[Worker] ⚠️ Proxy [${proxy?.maskedUrl || 'N/A'}] lỗi liên tiếp ${consecutiveErrors} lần (${error}). Đang yêu cầu xoay Proxy mới...`);
+      await reportProxyIssueAndRotate('proxy_error', error);
+    }
+  });
 
   // Tự động lưu lại tài khoản mới nếu Bot bị Ban trong game và tự đổi tên
   localMcBot.on('banDetected', () => {
@@ -328,6 +483,14 @@ if (BOT_ROLE === 'worker' || BOT_ROLE === 'standalone') {
 
   localMcBot.on('ipLimitDetected', async ({ username, reason }) => {
     console.warn(`[Worker] 🚨 Nhận tín hiệu ipLimitDetected: [${username}] - Lý do: [${reason}]`);
+
+    // Ưu tiên tự động xoay sang Proxy dự phòng trong Pool trước khi phải xóa/xoay Render service
+    const rotRes = await reportProxyIssueAndRotate('ip_limit', reason);
+    if (rotRes && rotRes.rotated) {
+      console.log(`[Worker] ✅ Đã tự động xoay sang Proxy mới sau khi dính giới hạn IP. Bỏ qua xoay Render.`);
+      return;
+    }
+
     const isRenderWorker = Boolean(
       process.env.RENDER_SERVICE_ID ||
       process.env.RENDER_ACCOUNT_ID ||
@@ -385,6 +548,7 @@ if (BOT_ROLE === 'worker' || BOT_ROLE === 'standalone') {
   });
 
   localMcBot.connect();
+  pullInitialProxyFromMaster().catch(() => {});
 }
 
 /**
@@ -448,7 +612,8 @@ async function startSatelliteClientLoop() {
           online: isOnline,
           ready: isReady,
           busy: isBusy,
-          targetPlayer: localMcBot.targetPlayer || null
+          targetPlayer: localMcBot.targetPlayer || null,
+          proxy: localMcBot.getProxyInfo ? localMcBot.getProxyInfo() : null
         })
       });
 
@@ -458,6 +623,15 @@ async function startSatelliteClientLoop() {
       }
 
       const data = await res.json().catch(() => ({}));
+
+      // 0. Nếu Master gửi lệnh cập nhật Proxy hoặc đồng bộ ProxyConfig
+      if (data.command === 'update_proxy' && data.proxyConfig) {
+        applyMasterProxyConfig(data.proxyConfig, data.proxyConfig.reason || 'Lệnh cập nhật Proxy từ Master');
+        await new Promise(r => setTimeout(r, 1500));
+        continue;
+      } else if (data.proxyConfig) {
+        applyMasterProxyConfig(data.proxyConfig, 'Đồng bộ Proxy từ Master');
+      }
 
       // 1. Nếu Master gửi lệnh restart (giữ nguyên tài khoản & mật khẩu cũ để tránh bị khóa 100 acc/IP)
       if (data.command === 'restart') {
@@ -583,15 +757,18 @@ if (shouldSkipMongoOnWispbyte) {
       if (configHelper) {
         await configHelper.syncFromMongo();
       }
-      if (queueDispatcher) {
-        await queueDispatcher.initWorkers();
-      }
       syncMasterKeepalive().catch(() => {});
     }
+    if (queueDispatcher) {
+      await queueDispatcher.initWorkers();
+    }
     startSatelliteClientLoop().catch(err => console.error('[Satellite-Worker] Lỗi vòng lặp:', err.message));
-  }).catch(err => {
+  }).catch(async (err) => {
     console.warn('[MongoHelper] Lỗi khởi tạo MongoDB ban đầu:', err.message);
     skinHelper.initSkinHelper({ skipMongo: true }).catch(() => {});
+    if (queueDispatcher) {
+      await queueDispatcher.initWorkers().catch(() => {});
+    }
     startSatelliteClientLoop().catch(e => console.error('[Satellite-Worker] Lỗi vòng lặp:', e.message));
   });
 }
@@ -645,6 +822,14 @@ if (process.stdin && typeof process.stdin.on === 'function') {
         } else {
           localMcBot.scheduleReconnect();
         }
+      }
+      return;
+    }
+
+    if (lower === '/proxy' || lower === 'proxy') {
+      if (localMcBot && localMcBot.getProxyInfo) {
+        const info = localMcBot.getProxyInfo();
+        console.log(`[Console] 🌐 Proxy hiện tại: ${info.enabled ? info.maskedUrl : 'Trực tiếp (Không dùng Proxy)'}${info.lastError ? ` | Lỗi gần nhất: ${info.lastError}` : ''}`);
       }
       return;
     }
@@ -722,11 +907,141 @@ const server = http.createServer(async (req, res) => {
       ready: isReady,
       busy: isBusy,
       username: localMcBot ? localMcBot.credentials.username : 'NoLocalBot',
+      proxy: localMcBot && localMcBot.getProxyInfo ? localMcBot.getProxyInfo() : null,
       isLeader: BOT_ROLE === 'master' ? masterElection.isLeader : (BOT_ROLE === 'standalone' ? true : undefined),
       masterInstanceId: BOT_ROLE === 'master' ? masterElection.instanceId : undefined,
       timestamp: new Date().toISOString()
     };
     return res.end(JSON.stringify(healthStatus));
+  }
+
+  // Endpoint API cập nhật Proxy động cho Worker Node từ xa (Master đẩy xuống)
+  if (url.pathname === '/api/proxy' && req.method === 'POST') {
+    if (WORKER_SECRET) {
+      const authHeader = req.headers['x-worker-secret'];
+      if (authHeader !== WORKER_SECRET) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ success: false, error: 'Unauthorized: Sai WORKER_SECRET' }));
+      }
+    }
+
+    if (!localMcBot) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ success: false, error: 'Node này không chạy Local Worker' }));
+    }
+
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', () => {
+      try {
+        const payload = JSON.parse(body || '{}');
+        const changed = applyMasterProxyConfig(payload, payload.reason || 'Cập nhật Proxy từ Master');
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({
+          success: true,
+          changed,
+          proxy: localMcBot.getProxyInfo()
+        }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+  // Endpoint API cho Remote Worker tự kéo cấu hình Proxy từ Master khi mới khởi động
+  if (url.pathname === '/api/worker/proxy-config' && req.method === 'GET') {
+    if (WORKER_SECRET) {
+      const authHeader = req.headers['x-worker-secret'];
+      if (authHeader !== WORKER_SECRET) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ success: false, error: 'Unauthorized: Sai WORKER_SECRET' }));
+      }
+    }
+    if (!queueDispatcher || !proxyManager) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ success: false, error: 'Node này không quản lý Proxy' }));
+    }
+
+    const qUrl = url.searchParams.get('workerUrl') || '';
+    const qId = url.searchParams.get('workerId') || '';
+    const target = await queueDispatcher.resolveWorkerTarget(qId || qUrl);
+    const workerKey = target ? target.workerKey : (qId || qUrl || 'remote_unknown');
+    const proxyConfig = proxyManager.getProxyForWorker(workerKey, {
+      name: target?.name || qUrl || workerKey,
+      type: target?.type || 'remote'
+    });
+
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    return res.end(JSON.stringify({ success: true, workerKey, proxyConfig }));
+  }
+
+  // Endpoint API nhận báo cáo lỗi Proxy / IP Limit từ Worker để tự động xoay sang Proxy khác trong Pool
+  if (url.pathname === '/api/worker-proxy-issue' && req.method === 'POST') {
+    if (WORKER_SECRET) {
+      const authHeader = req.headers['x-worker-secret'];
+      if (authHeader !== WORKER_SECRET) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ success: false, error: 'Unauthorized: Sai WORKER_SECRET' }));
+      }
+    }
+    if (!queueDispatcher || !proxyManager) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ success: false, error: 'Node này không quản lý Proxy' }));
+    }
+
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', async () => {
+      try {
+        const payload = JSON.parse(body || '{}');
+        const target = await queueDispatcher.resolveWorkerTarget(payload.workerId || payload.workerUrl || payload.name);
+        const workerKey = target
+          ? target.workerKey
+          : (payload.workerId || payload.workerUrl || 'worker_unknown');
+        const workerName = target?.name || payload.name || workerKey;
+
+        const rotRes = await proxyManager.reportWorkerProxyIssue(workerKey, {
+          proxyId: payload.proxyId || null,
+          reason: payload.reason || '',
+          type: payload.type || 'proxy_error',
+          meta: { name: workerName, type: target?.type || (payload.isSatellite ? 'satellite' : 'remote') }
+        });
+
+        // Nếu đang ở chế độ SHARED và proxy chung vừa đổi -> đồng bộ luôn các worker khác
+        if (rotRes.rotated && proxyManager.getSettings().mode === 'shared') {
+          queueDispatcher.syncAllWorkersProxy(`Auto-Rotate Shared (${payload.type || 'proxy_error'})`).catch(() => {});
+        }
+
+        // Gửi thông báo Admin ngắn gọn nếu xoay thành công
+        if (rotRes.rotated && global.globalDiscordClient && ADMIN_ID) {
+          try {
+            const adminUser = await global.globalDiscordClient.users.fetch(ADMIN_ID);
+            if (adminUser) {
+              adminUser.send(
+                `🔄 **[Auto-Rotate Proxy]** Worker **${workerName}** vừa tự động đổi Proxy do \`${payload.type || 'proxy_error'}\`\n` +
+                `• Lý do: \`${payload.reason || 'N/A'}\`\n` +
+                `• Proxy cũ: \`${rotRes.previousMaskedUrl || 'N/A'}\`\n` +
+                `• Proxy mới: \`${rotRes.nextProxy?.maskedUrl || 'N/A'}\``
+              ).catch(() => {});
+            }
+          } catch (e) {}
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({
+          success: true,
+          rotated: Boolean(rotRes.rotated),
+          nextProxy: rotRes.nextProxy ? { id: rotRes.nextProxy.id, maskedUrl: rotRes.nextProxy.maskedUrl } : null,
+          proxyConfig: rotRes.proxyConfig
+        }));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
+    return;
   }
 
   // Endpoint API restart dành cho Worker Node từ xa
@@ -1389,7 +1704,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
     // Danh sách lệnh hợp lệ
     const allowedCommands = ['stats', 'order', 'bal', 'ah', 'amethyst', 'online', 'ping', 'help', 'lb', 'donate', 'bounty', 'item', 'math', 'ai', 'chat'];
-    const adminCommands = ['help', 'status', 'workers', 'restart', 'mode', 'render', 'toggle', 'ai', 'tracker', 'theodoi', 'master', 'failover', 'wispbyte', 'bothost', 'bh'];
+    const adminCommands = ['help', 'status', 'workers', 'proxy', 'proxies', 'restart', 'mode', 'render', 'toggle', 'ai', 'tracker', 'theodoi', 'master', 'failover', 'wispbyte', 'bothost', 'bh'];
 
     // 2. Kiểm tra xem có phải lệnh game/người dùng hay không
     // Hỗ trợ: ?stats trong server hoặc stats trong DM
@@ -1536,7 +1851,217 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
     try {
       if (command === 'help') {
-         await safeSend(message.channel, '**Danh sách lệnh Admin:**\n- `!master [status/switch]`: Xem hoặc chuyển đổi quyền giữa 2 Master (Active / Standby)\n- `!status` hoặc `!workers`: Xem danh sách và trạng thái toàn bộ Workers (Local, Remote Render & Satellite Wispbyte)\n- `!bothost [list/add/deploy/remind/delete]`: Quản lý Worker trên Bot-Hosting.net & tự động gửi link nhắc hạn 8h sáng\n- `!wispbyte [list/add/remove/check]`: Quản lý đa tài khoản Wispbyte & tự động truy cập Client Panel 24h/lần\n- `!restart`: Random tên mới và khởi động lại bot ngay lập tức\n- `!mode` hoặc `!render`: Chuyển đổi chế độ hiển thị danh sách (Text / Image)\n- `!toggle off/on [lời nhắn]`: Bật/tắt việc nhận Slash Commands từ user khác.\n- `!ai off/on [lời nhắn]`: Bật/tắt tính năng trò chuyện AI với người dùng.\n- `!tracker [trang]`: Xem danh sách và trạng thái theo dõi số dư định kỳ (phân trang)\n- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n- `!tracker check`: Kích hoạt vòng lặp check bal cho các người chơi ngay lập tức');
+         await safeSend(message.channel, '**Danh sách lệnh Admin:**\n- `!master [status/switch]`: Xem hoặc chuyển đổi quyền giữa 2 Master (Active / Standby)\n- `!status` hoặc `!workers`: Xem danh sách và trạng thái toàn bộ Workers (Local, Remote Render & Satellite Wispbyte)\n- `!proxy [list/mode/add/shared/remove/test/rotate/rebalance/help]`: Quản lý Proxy dùng chung hoặc tự phân phối nhiều Proxy cho Workers\n- `!bothost [list/add/deploy/remind/delete]`: Quản lý Worker trên Bot-Hosting.net & tự động gửi link nhắc hạn 8h sáng\n- `!wispbyte [list/add/remove/check]`: Quản lý đa tài khoản Wispbyte & tự động truy cập Client Panel 24h/lần\n- `!restart`: Random tên mới và khởi động lại bot ngay lập tức\n- `!mode` hoặc `!render`: Chuyển đổi chế độ hiển thị danh sách (Text / Image)\n- `!toggle off/on [lời nhắn]`: Bật/tắt việc nhận Slash Commands từ user khác.\n- `!ai off/on [lời nhắn]`: Bật/tắt tính năng trò chuyện AI với người dùng.\n- `!tracker [trang]`: Xem danh sách và trạng thái theo dõi số dư định kỳ (phân trang)\n- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n- `!tracker check`: Kích hoạt vòng lặp check bal cho các người chơi ngay lập tức');
+      } else if (command === 'proxy' || command === 'proxies') {
+         const sub = (args.shift() || 'list').toLowerCase();
+         if (sub === 'help') {
+           return await safeSend(
+             message.channel,
+             '📖 **Hướng dẫn lệnh `!proxy` (Quản lý Proxy cho Workers):**\n' +
+             '• `!proxy` hoặc `!proxy list`: Xem chế độ hiện tại, danh sách Proxy & phân phối Worker\n' +
+             '• `!proxy mode <off|shared|distribute>`: Đổi chế độ (`off` = trực tiếp, `shared` = dùng chung 1 proxy, `distribute` = tự phân phối nhiều proxy)\n' +
+             '• `!proxy add <proxy1> [proxy2...]`: Thêm 1 hoặc nhiều proxy (hỗ trợ dán nhiều dòng: `socks5://user:pass@ip:port`, `http://ip:port`, `ip:port:user:pass`, `ip:port`)\n' +
+             '• `!proxy shared <stt_hoặc_id>`: Chọn Proxy làm Proxy dùng chung & bật chế độ `shared`\n' +
+             '• `!proxy test [stt_hoặc_id]`: Kiểm tra kết nối & đo ping tới KingMC (để trống để test tất cả)\n' +
+             '• `!proxy rotate <stt_hoặc_tên_worker|all>`: Xoay Proxy cho 1 Worker (hoặc `all` để phân phối lại toàn bộ)\n' +
+             '• `!proxy rebalance`: Chia đều lại toàn bộ Proxy cho tất cả Workers\n' +
+             '• `!proxy reset <stt_hoặc_id>`: Xóa trạng thái lỗi / cooldown của 1 Proxy\n' +
+             '• `!proxy remove <stt_hoặc_id>`: Xóa Proxy khỏi hệ thống'
+           );
+         } else if (sub === 'mode') {
+           const targetMode = (args.shift() || '').toLowerCase();
+           if (!['off', 'shared', 'distribute'].includes(targetMode)) {
+             return await safeSend(message.channel, '⚠️ Cú pháp: `!proxy mode <off|shared|distribute>`');
+           }
+           await proxyManager.updateSettings({ mode: targetMode });
+           const syncRes = targetMode === 'distribute'
+             ? await queueDispatcher.rebalanceAllWorkersProxy(`Chuyển chế độ ${targetMode}`)
+             : await queueDispatcher.syncAllWorkersProxy(`Chuyển chế độ ${targetMode}`);
+           const modeLabels = {
+             off: '🔴 TẮT (Kết nối trực tiếp)',
+             shared: '🔵 DÙNG CHUNG (Shared Proxy)',
+             distribute: '🟢 TỰ PHÂN PHỐI (Multi-Proxy Pool)'
+           };
+           return await safeSend(
+             message.channel,
+             `✅ Đã chuyển chế độ Proxy sang **${modeLabels[targetMode]}**.\n` +
+             `📡 Đã đồng bộ tới **${syncRes.syncedCount}/${syncRes.total}** Worker đang hoạt động.`
+           );
+         } else if (sub === 'add' || sub === 'them') {
+           // Lấy toàn bộ phần nội dung sau "!proxy add" (giữ nguyên xuống dòng nếu dán nhiều dòng)
+           const rawAfterAdd = cleanText.replace(/^!(?:proxy|proxies)\s+(?:add|them)\s*/i, '').trim();
+           if (!rawAfterAdd) {
+             return await safeSend(
+               message.channel,
+               '⚠️ Cú pháp: `!proxy add <proxy>` (có thể dán nhiều dòng)\n' +
+               'Ví dụ:\n`!proxy add socks5://user:pass@1.2.3.4:1080`\n`!proxy add http://1.2.3.4:8080`\n`!proxy add 1.2.3.4:1080:user:pass`'
+             );
+           }
+           try {
+             const res = await proxyManager.addProxies({ rawText: rawAfterAdd });
+             let reply = `✅ **Đã nhập Proxy hoàn tất!**\n` +
+               `• Thêm mới: **${res.addedCount}** | Cập nhật: **${res.updatedCount}** | Lỗi định dạng: **${res.invalidCount}**\n` +
+               `• Tổng số Proxy trong kho: **${res.total}**`;
+             if (res.invalidCount > 0) {
+               reply += `\n⚠️ Dòng lỗi đầu tiên: \`${res.invalid[0].line}\``;
+             }
+             const curMode = proxyManager.getSettings().mode;
+             if (curMode !== 'off') {
+               const syncRes = await queueDispatcher.syncAllWorkersProxy('Thêm Proxy mới');
+               reply += `\n📡 Đã đồng bộ cấu hình tới **${syncRes.syncedCount}/${syncRes.total}** Worker.`;
+             } else {
+               reply += `\n💡 *Gợi ý:* Dùng \`!proxy mode shared\` (dùng chung) hoặc \`!proxy mode distribute\` (tự phân phối nhiều proxy) để kích hoạt.`;
+             }
+             return await safeSend(message.channel, reply);
+           } catch (err) {
+             return await safeSend(message.channel, `❌ **Lỗi thêm Proxy:** ${err.message}`);
+           }
+         } else if (sub === 'shared' || sub === 'setshared') {
+           const target = args.join(' ').trim();
+           if (!target) {
+             return await safeSend(message.channel, '⚠️ Cú pháp: `!proxy shared <stt_hoặc_id>` (dùng `!proxy list` để xem số thứ tự)');
+           }
+           try {
+             const found = proxyManager.findProxy(target);
+             if (!found) return await safeSend(message.channel, `⚠️ Không tìm thấy Proxy \`${target}\`.`);
+             await proxyManager.updateSettings({ mode: 'shared', sharedProxyId: found.id });
+             const syncRes = await queueDispatcher.syncAllWorkersProxy('Chọn Shared Proxy mới');
+             return await safeSend(
+               message.channel,
+               `✅ Đã đặt **\`${found.maskedUrl}\`** làm **Proxy dùng chung (SHARED)**!\n` +
+               `📡 Đã đồng bộ tới **${syncRes.syncedCount}/${syncRes.total}** Worker.`
+             );
+           } catch (err) {
+             return await safeSend(message.channel, `❌ Lỗi: ${err.message}`);
+           }
+         } else if (sub === 'remove' || sub === 'delete' || sub === 'xoa') {
+           const target = args.join(' ').trim();
+           if (!target) {
+             return await safeSend(message.channel, '⚠️ Cú pháp: `!proxy remove <stt_hoặc_id>`');
+           }
+           try {
+             const removed = await proxyManager.removeProxy(target);
+             const syncRes = await queueDispatcher.syncAllWorkersProxy('Xóa Proxy');
+             return await safeSend(
+               message.channel,
+               `🗑️ Đã xóa Proxy \`${removed.maskedUrl}\` khỏi kho.\n📡 Đã đồng bộ lại **${syncRes.syncedCount}/${syncRes.total}** Worker.`
+             );
+           } catch (err) {
+             return await safeSend(message.channel, `❌ Lỗi xóa Proxy: ${err.message}`);
+           }
+         } else if (sub === 'reset') {
+           const target = args.join(' ').trim();
+           if (!target) {
+             return await safeSend(message.channel, '⚠️ Cú pháp: `!proxy reset <stt_hoặc_id>`');
+           }
+           try {
+             const resetP = await proxyManager.resetProxyStatus(target);
+             return await safeSend(message.channel, `♻️ Đã đặt lại trạng thái & xóa cooldown cho Proxy \`${resetP.maskedUrl}\`.`);
+           } catch (err) {
+             return await safeSend(message.channel, `❌ Lỗi: ${err.message}`);
+           }
+         } else if (sub === 'test' || sub === 'check') {
+           const target = args.join(' ').trim();
+           if (target) {
+             const statusMsg = await safeSend(message.channel, `⏳ Đang kiểm tra kết nối Proxy \`${target}\` tới KingMC...`);
+             try {
+               const res = await proxyManager.testProxy(target);
+               const icon = res.success ? '🟢' : '🔴';
+               return await statusMsg.edit(
+                 `${icon} **Kết quả Test Proxy:** \`${res.maskedUrl}\`\n` +
+                 (res.success ? `• Trạng thái: **Online** | Độ trễ: **${res.latency} ms**` : `• Trạng thái: **Lỗi** | Chi tiết: \`${res.error}\``)
+               );
+             } catch (err) {
+               return await statusMsg.edit(`❌ Lỗi test Proxy: ${err.message}`);
+             }
+           } else {
+             const statusMsg = await safeSend(message.channel, '⏳ Đang kiểm tra toàn bộ Proxy đang bật tới KingMC...');
+             const res = await proxyManager.testAllProxies();
+             if (res.total === 0) {
+               return await statusMsg.edit('ℹ️ Chưa có Proxy nào đang bật trong kho. Dùng `!proxy add <proxy>` để thêm.');
+             }
+             let txt = `🌐 **KẾT QUẢ TEST PROXY (${res.onlineCount}/${res.total} Online):**\n\n`;
+             res.results.forEach((r, idx) => {
+               const icon = r.success ? '🟢' : '🔴';
+               txt += `**${idx + 1}. ${icon}** \`${r.maskedUrl || r.proxy?.maskedUrl || 'N/A'}\` — ${r.success ? `**${r.latency} ms**` : `Lỗi: \`${r.error}\``}\n`;
+             });
+             return await statusMsg.edit(txt.slice(0, 1950));
+           }
+         } else if (sub === 'rebalance' || sub === 'sync') {
+           const syncRes = await queueDispatcher.rebalanceAllWorkersProxy('Admin !proxy rebalance');
+           return await safeSend(
+             message.channel,
+             `⚖️ **Đã phân phối lại Proxy cho toàn bộ Workers!**\n• Đã đồng bộ: **${syncRes.syncedCount}/${syncRes.total}** Worker.`
+           );
+         } else if (sub === 'rotate' || sub === 'xoay') {
+           const targetArg = args.join(' ').trim();
+           if (!targetArg || targetArg.toLowerCase() === 'all') {
+             const syncRes = await queueDispatcher.rebalanceAllWorkersProxy('Admin !proxy rotate all');
+             return await safeSend(
+               message.channel,
+               `🔄 **Đã phân phối / xoay lại Proxy cho toàn bộ Workers!** (${syncRes.syncedCount}/${syncRes.total} thành công)`
+             );
+           }
+           const allWorkers = await queueDispatcher.getAllWorkersStatus();
+           let matchedWorker = null;
+           if (/^\d+$/.test(targetArg)) {
+             const wIdx = parseInt(targetArg, 10) - 1;
+             if (wIdx >= 0 && wIdx < allWorkers.length) matchedWorker = allWorkers[wIdx];
+           }
+           if (!matchedWorker) {
+             matchedWorker = allWorkers.find(
+               w => String(w.workerKey || w.id).toLowerCase() === targetArg.toLowerCase() ||
+                    String(w.name || '').toLowerCase().includes(targetArg.toLowerCase())
+             );
+           }
+           if (!matchedWorker) {
+             return await safeSend(message.channel, `⚠️ Không tìm thấy Worker \`${targetArg}\`. Dùng \`!status\` để xem số thứ tự Worker.`);
+           }
+           const rotRes = await proxyManager.rotateWorkerProxy(matchedWorker.workerKey || matchedWorker.id, 'Admin !proxy rotate', {
+             name: matchedWorker.name,
+             type: matchedWorker.type
+           });
+           await queueDispatcher.pushProxyToWorker(matchedWorker.workerKey || matchedWorker.id, rotRes.proxyConfig, 'Admin !proxy rotate');
+           if (rotRes.rotated && rotRes.nextProxy) {
+             return await safeSend(
+               message.channel,
+               `🔄 Đã xoay Proxy cho Worker **${matchedWorker.name}**:\n` +
+               `• Cũ: \`${rotRes.previousMaskedUrl || 'Direct'}\`\n` +
+               `• Mới: \`${rotRes.nextProxy.maskedUrl}\``
+             );
+           }
+           return await safeSend(message.channel, `⚠️ Không còn Proxy dự phòng khác khả dụng để xoay cho **${matchedWorker.name}**.`);
+         } else {
+           // !proxy / !proxy list
+           const settings = proxyManager.getSettings();
+           const list = proxyManager.getAllProxiesSafe();
+           const modeBadge = settings.mode === 'shared'
+             ? '🔵 **SHARED** (Dùng chung 1 Proxy)'
+             : settings.mode === 'distribute'
+               ? '🟢 **DISTRIBUTE** (Tự phân phối nhiều Proxy)'
+               : '⚪ **OFF** (Kết nối trực tiếp)';
+
+           let txt = `🌐 **QUẢN LÝ PROXY WORKERS (${list.length} Proxy)**\n` +
+             `• Chế độ hiện tại: ${modeBadge}\n` +
+             `• Tự động xoay khi lỗi / IP Limit: ${settings.autoRotateOnError ? '🟢 BẬT' : '🔴 TẮT'} *(Cooldown: ${settings.cooldownMinutes} phút)*\n\n`;
+
+           if (list.length === 0) {
+             txt += `ℹ️ *Chưa có Proxy nào trong kho.*\nGõ \`!proxy add socks5://user:pass@ip:port\` hoặc \`!proxy help\` để xem hướng dẫn.`;
+           } else {
+             list.forEach((p, idx) => {
+               const stIcon = !p.isActive ? '⏸️' : (p.status === 'online' ? '🟢' : (p.status === 'dead' ? '🔴' : (p.status === 'limited' ? '🟡' : '⚪')));
+               const latStr = p.latency >= 0 ? `${p.latency}ms` : 'N/A';
+               const sharedTag = (settings.mode === 'shared' && p.isSharedSelected) ? ' ⭐[SHARED]' : '';
+               const workersStr = p.assignedWorkers.length > 0
+                 ? p.assignedWorkers.map(w => w.name).join(', ')
+                 : 'Chưa gán';
+               txt += `**${idx + 1}. ${stIcon}** \`${p.maskedUrl}\`${sharedTag}\n` +
+                 `   └ Ping: \`${latStr}\` | Lỗi: \`${p.failCount}\` | Workers: **${workersStr}**\n`;
+             });
+             txt += `\n💡 *Dùng \`!proxy help\` để xem tất cả lệnh quản lý nhanh.*`;
+           }
+           return await safeSend(message.channel, txt);
+         }
       } else if (command === 'bothost' || command === 'bh') {
          const sub = (args.shift() || 'list').toLowerCase();
          if (sub === 'add' || sub === 'set') {
@@ -1821,8 +2346,12 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
              statusStr = '🟢 **Rảnh / Sẵn sàng**';
            }
 
+           const proxyDisplay = w.proxy?.enabled
+             ? `\`${w.proxy.maskedUrl}\``
+             : (w.proxyAssignment?.assignedProxy ? `\`${w.proxyAssignment.assignedProxy.maskedUrl}\` *(đang đồng bộ)*` : '`Trực tiếp`');
            text += `**${idx + 1}. [${w.type.toUpperCase()}] ${w.name}**\n`;
            text += `   - Bot Username: \`${w.username}\`\n`;
+           text += `   - Proxy: ${proxyDisplay}\n`;
            text += `   - Trạng thái: ${statusStr}\n`;
            if (w.error) text += `   - Lỗi: \`${w.error}\`\n`;
            text += '\n';

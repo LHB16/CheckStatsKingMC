@@ -14,7 +14,9 @@ import {
   AlertTriangle, 
   X,
   ExternalLink,
-  ShieldAlert
+  ShieldAlert,
+  Globe,
+  Shuffle
 } from 'lucide-react';
 import { api } from '../api';
 
@@ -111,6 +113,20 @@ export default function WorkersPage() {
       await fetchWorkers();
     } catch (err) {
       alert(`Lỗi restart: ${err.message}`);
+    } finally {
+      setOperatingId(null);
+    }
+  };
+
+  const handleRotateProxy = async (worker) => {
+    const wKey = worker.workerKey || worker.id || worker._id;
+    setOperatingId(wKey);
+    try {
+      const res = await api.rotateWorkerProxy(wKey);
+      alert(res.message || 'Đã gửi yêu cầu xoay Proxy.');
+      await fetchWorkers();
+    } catch (err) {
+      alert(`Lỗi xoay Proxy: ${err.message}`);
     } finally {
       setOperatingId(null);
     }
@@ -260,6 +276,22 @@ export default function WorkersPage() {
                       </span>
                     </div>
 
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400 flex items-center gap-1.5 shrink-0">
+                        <Globe className="w-3.5 h-3.5 text-slate-500" strokeWidth={1.75} />
+                        <span>Proxy:</span>
+                      </span>
+                      <span className="font-mono text-[11px] truncate max-w-[180px]" title={worker.proxy?.enabled ? worker.proxy.maskedUrl : (worker.proxyAssignment?.assignedProxy?.maskedUrl || 'Trực tiếp')}>
+                        {worker.proxy?.enabled ? (
+                          <span className="text-sky-400">{worker.proxy.maskedUrl}</span>
+                        ) : worker.proxyAssignment?.assignedProxy ? (
+                          <span className="text-amber-400">{worker.proxyAssignment.assignedProxy.maskedUrl}</span>
+                        ) : (
+                          <span className="text-slate-500">Trực tiếp</span>
+                        )}
+                      </span>
+                    </div>
+
                     {worker.lastHeartbeat && (
                       <div className="flex items-center justify-between">
                         <span className="text-slate-400 flex items-center gap-1.5">
@@ -308,11 +340,22 @@ export default function WorkersPage() {
                     <button
                       onClick={() => handleRestart(worker.id || worker._id, worker.name)}
                       disabled={isOperating || !isActive}
-                      title="Đổi tên và Khởi động lại Bot in-game"
+                      title="Khởi động lại Bot in-game"
                       className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-400 text-xs transition-all cursor-pointer disabled:opacity-40"
                     >
                       <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} />
                     </button>
+
+                    {worker.proxyAssignment?.mode && worker.proxyAssignment.mode !== 'off' && (
+                      <button
+                        onClick={() => handleRotateProxy(worker)}
+                        disabled={isOperating || !isActive}
+                        title="Xoay sang Proxy khác trong Pool"
+                        className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-400 text-xs transition-all cursor-pointer disabled:opacity-40"
+                      >
+                        <Shuffle className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      </button>
+                    )}
                   </div>
 
                   {!isLocal && (
