@@ -45,8 +45,57 @@ class ProxyManager {
     this.workerAssignments = new Map(); // workerKey -> proxyId
     this.workerMeta = new Map(); // workerKey -> { name, type, updatedAt }
     this.workerExcludedProxies = new Map(); // workerKey -> Map<proxyId, expiresAt>
+    this.lastAlertSentAt = new Map(); // proxyId -> timestamp (chống spam cảnh báo trùng)
+    this.alertCooldownMs = 30 * 60 * 1000;
+    this.alertNotifier = null;
+    this.healthMonitorTimer = null;
+    this.healthMonitorInitialTimer = null;
+    this.isMonitoringHealth = false;
     this.isInitialized = false;
     this.memCounter = 1;
+  }
+
+  /**
+   * Đăng ký hàm gửi cảnh báo tới Admin (VD: Discord DM) khi ping Proxy lỗi hoặc phục hồi
+   */
+  setAlertNotifier(notifierFn) {
+    this.alertNotifier = typeof notifierFn === 'function' ? notifierFn : null;
+  }
+
+  async emitProxyAlert({ event = 'ping_failed', proxy = null, error = '', latency = -1, source = 'health_check', prevStatus = '', force = false } = {}) {
+    if (!this.alertNotifier || !proxy) return false;
+    const proxyId = String(proxy.id || proxy._id || proxy.proxyKey || '');
+    const now = Date.now();
+    const isTransitionToDead = event === 'ping_failed' && prevStatus !== 'dead';
+
+    if (event === 'ping_failed' && !force && !isTransitionToDead) {
+      const lastSent = this.lastAlertSentAt.get(proxyId) || 0;
+      if (now - lastSent < this.alertCooldownMs) {
+        return false;
+      }
+    }
+
+    if (event === 'ping_failed') {
+      this.lastAlertSentAt.set(proxyId, now);
+    } else if (event === 'recovered') {
+      this.lastAlertSentAt.delete(proxyId);
+    }
+
+    try {
+      await this.alertNotifier({
+        event,
+        proxy: this.serializeProxySafe(proxy),
+        mode: this.settings.mode,
+        error: error || proxy.lastError || '',
+        latency,
+        source,
+        prevStatus
+      });
+      return true;
+    } catch (err) {
+      console.warn('[ProxyManager] Lỗi gửi cảnh báo Proxy tới Admin:', err.message);
+      return false;
+    }
   }
 
   /**
@@ -540,7 +589,7 @@ class ProxyManager {
   /**
    * Kiểm tra kết nối thực tế 1 Proxy tới server KingMC
    */
-  async testProxy(idOrKey, targetHost = null, targetPort = null) {
+  async testProxy(idOrKey, targetHost = null, targetPort = null, options = {}) {
     const target = this.findProxy(idOrKey);
     if (!target) {
       throw new Error('Không tìm thấy Proxy để kiểm tra.');
@@ -548,6 +597,7 @@ class ProxyManager {
 
     const mcHost = targetHost || (process.env.MC_SERVER_HOSTS || 'sgp.kingmc.vn').split(',')[0].trim() || 'sgp.kingmc.vn';
     const mcPort = parseInt(targetPort || process.env.MC_SERVER_PORT, 10) || 25565;
+    const prevStatus = target.status || 'unknown';
 
     const result = await testProxyConnection(target, mcHost, mcPort, 10000);
     const now = new Date();
@@ -571,6 +621,25 @@ class ProxyManager {
       await dbUpdateProxyById(target.id, updates);
     }
 
+    if (!result.success && options.notifyOnFail !== false) {
+      await this.emitProxyAlert({
+        event: 'ping_failed',
+        proxy: target,
+        error: updates.lastError,
+        source: options.source || 'ping',
+        prevStatus,
+        force: Boolean(options.forceNotify)
+      });
+    } else if (result.success && prevStatus === 'dead' && options.notifyOnRecover !== false) {
+      await this.emitProxyAlert({
+        event: 'recovered',
+        proxy: target,
+        latency: result.latency,
+        source: options.source || 'ping',
+        prevStatus
+      });
+    }
+
     return {
       ...result,
       proxy: this.serializeProxySafe(target)
@@ -580,7 +649,7 @@ class ProxyManager {
   /**
    * Kiểm tra song song toàn bộ Proxy đang hoạt động (giới hạn luồng concurrency)
    */
-  async testAllProxies(targetHost = null, targetPort = null, concurrency = 5) {
+  async testAllProxies(targetHost = null, targetPort = null, concurrency = 5, options = {}) {
     const targets = this.proxies.filter(p => p.isActive);
     const results = [];
     let cursor = 0;
@@ -590,7 +659,7 @@ class ProxyManager {
         const idx = cursor++;
         const proxy = targets[idx];
         try {
-          const r = await this.testProxy(proxy.id, targetHost, targetPort);
+          const r = await this.testProxy(proxy.id, targetHost, targetPort, options);
           results.push(r);
         } catch (err) {
           results.push({ success: false, error: err.message, proxy: this.serializeProxySafe(proxy) });
@@ -608,6 +677,59 @@ class ProxyManager {
       deadCount: targets.length - onlineCount,
       results
     };
+  }
+
+  /**
+   * Khởi động tiến trình ping kiểm tra Proxy định kỳ & cảnh báo Admin nếu ping lỗi
+   */
+  startHealthMonitor({
+    intervalMs = parseInt(process.env.PROXY_PING_INTERVAL_MS, 10) || 5 * 60 * 1000,
+    initialDelayMs = 25000,
+    shouldRun = null
+  } = {}) {
+    this.stopHealthMonitor();
+
+    const runCycle = async () => {
+      if (this.isMonitoringHealth) return;
+      if (typeof shouldRun === 'function' && !shouldRun()) return;
+      if (this.settings.mode === 'off') return;
+      const activeCount = this.proxies.filter(p => p.isActive).length;
+      if (activeCount === 0) return;
+
+      this.isMonitoringHealth = true;
+      try {
+        await this.testAllProxies(null, null, 3, {
+          notifyOnFail: true,
+          notifyOnRecover: true,
+          source: 'auto_monitor'
+        });
+      } catch (err) {
+        console.warn('[ProxyManager] Lỗi kiểm tra sức khỏe Proxy định kỳ:', err.message);
+      } finally {
+        this.isMonitoringHealth = false;
+      }
+    };
+
+    this.healthMonitorInitialTimer = setTimeout(() => {
+      runCycle().catch(() => {});
+    }, initialDelayMs);
+
+    this.healthMonitorTimer = setInterval(() => {
+      runCycle().catch(() => {});
+    }, intervalMs);
+
+    console.log(`[ProxyManager] 🩺 Đã bật giám sát ping Proxy định kỳ (${Math.round(intervalMs / 60000)} phút/lần).`);
+  }
+
+  stopHealthMonitor() {
+    if (this.healthMonitorInitialTimer) {
+      clearTimeout(this.healthMonitorInitialTimer);
+      this.healthMonitorInitialTimer = null;
+    }
+    if (this.healthMonitorTimer) {
+      clearInterval(this.healthMonitorTimer);
+      this.healthMonitorTimer = null;
+    }
   }
 
   /**
@@ -949,6 +1071,7 @@ class ProxyManager {
     }
 
     const targetProxy = currentAssignedId ? this.findProxy(currentAssignedId) : null;
+    const prevTargetStatus = targetProxy ? (targetProxy.status || 'unknown') : 'unknown';
 
     if (targetProxy) {
       if (type === 'ip_limit') {
@@ -995,6 +1118,15 @@ class ProxyManager {
 
     // Nếu tắt autoRotateOnError và đây là lỗi tự động (không phải manual_rotate) -> giữ nguyên
     if (type !== 'manual_rotate' && !this.settings.autoRotateOnError) {
+      if (type === 'proxy_error' && targetProxy) {
+        await this.emitProxyAlert({
+          event: 'ping_failed',
+          proxy: targetProxy,
+          error: reason || targetProxy.lastError || 'Worker không thể kết nối qua Proxy',
+          source: `worker_${meta?.name || cleanKey}`,
+          prevStatus: prevTargetStatus
+        });
+      }
       return {
         rotated: false,
         reason: 'Đã tắt chế độ Tự động xoay Proxy (autoRotateOnError=false)',
@@ -1021,6 +1153,16 @@ class ProxyManager {
     const nextConfig = this.getProxyForWorker(cleanKey, meta);
     const nextId = nextConfig.proxy ? nextConfig.proxy.id : null;
     const rotated = Boolean(nextId && nextId !== currentAssignedId);
+
+    if (type === 'proxy_error' && !rotated && targetProxy) {
+      await this.emitProxyAlert({
+        event: 'ping_failed',
+        proxy: targetProxy,
+        error: reason || targetProxy.lastError || 'Worker không thể kết nối qua Proxy',
+        source: `worker_${meta?.name || cleanKey}`,
+        prevStatus: prevTargetStatus
+      });
+    }
 
     return {
       rotated,

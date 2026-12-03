@@ -1642,6 +1642,44 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       discordClient: client,
       adminId: ADMIN_ID
     });
+
+    // Đăng ký cảnh báo DM Admin khi ping Proxy lỗi hoặc phục hồi & bật giám sát Proxy định kỳ
+    if (proxyManager) {
+      proxyManager.setAlertNotifier(async ({ event, proxy, mode, error, latency, source }) => {
+        if (!ADMIN_ID || !client || (BOT_ROLE === 'master' && !masterElection.isLeader)) return;
+        try {
+          const adminUser = await client.users.fetch(ADMIN_ID);
+          if (!adminUser) return;
+
+          const proxyLabel = proxy?.label ? `${proxy.label} (\`${proxy.maskedUrl}\`)` : `\`${proxy?.maskedUrl || 'N/A'}\``;
+          const modeLabel = String(mode || 'shared').toUpperCase();
+
+          if (event === 'ping_failed') {
+            await adminUser.send(
+              `🚨 **[CẢNH BÁO PROXY] Ping Proxy không thành công!**\n` +
+              `• **Proxy:** ${proxyLabel}\n` +
+              `• **Chế độ:** \`${modeLabel}\`\n` +
+              `• **Nguồn kiểm tra:** \`${source || 'ping'}\`\n` +
+              `• **Số lần lỗi:** \`${proxy?.failCount || 1}\`\n` +
+              `• **Chi tiết lỗi:** \`${error || 'Không thể kết nối'}\`\n` +
+              `💡 *Dùng \`!proxy test\` để kiểm tra lại hoặc \`!proxy add <proxy_mới>\` để cập nhật.*`
+            );
+          } else if (event === 'recovered') {
+            await adminUser.send(
+              `🟢 **[KHÔI PHỤC PROXY] Proxy đã ping thành công trở lại!**\n` +
+              `• **Proxy:** ${proxyLabel}\n` +
+              `• **Độ trễ:** \`${latency} ms\``
+            );
+          }
+        } catch (dmErr) {
+          console.warn('[ProxyMonitor] Không thể gửi DM cảnh báo Proxy cho Admin:', dmErr.message);
+        }
+      });
+
+      proxyManager.startHealthMonitor({
+        shouldRun: () => (BOT_ROLE !== 'master' || masterElection.isLeader) && isDiscordClientReady
+      });
+    }
   });
 
   // Tự động đồng bộ khi Bot tham gia hoặc rời server Discord
@@ -2021,7 +2059,10 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
            if (target) {
              const statusMsg = await safeSend(message.channel, `⏳ Đang kiểm tra kết nối Proxy \`${target}\` tới KingMC...`);
              try {
-               const res = await proxyManager.testProxy(target);
+               const res = await proxyManager.testProxy(target, null, null, {
+                 notifyOnFail: !isDirectMessage,
+                 source: 'admin_command'
+               });
                const icon = res.success ? '🟢' : '🔴';
                return await statusMsg.edit(
                  `${icon} **Kết quả Test Proxy:** \`${res.maskedUrl}\`\n` +
@@ -2032,7 +2073,10 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
              }
            } else {
              const statusMsg = await safeSend(message.channel, '⏳ Đang kiểm tra toàn bộ Proxy đang bật tới KingMC...');
-             const res = await proxyManager.testAllProxies();
+             const res = await proxyManager.testAllProxies(null, null, 5, {
+               notifyOnFail: !isDirectMessage,
+               source: 'admin_command'
+             });
              if (res.total === 0) {
                return await statusMsg.edit('ℹ️ Chưa có Proxy nào đang bật trong kho. Dùng `!proxy add <proxy>` để thêm.');
              }

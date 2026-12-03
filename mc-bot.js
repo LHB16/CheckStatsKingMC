@@ -9,6 +9,24 @@ const dns = require('dns');
 const skinHelper = require('./helpers/skinHelper');
 const { parseProxyString, getProxySignature, createProxySocket } = require('./helpers/proxyHelper');
 
+// Tọa độ xác nhận khu vực Sảnh KingMC:
+// - Tọa độ 1: Phòng Auth (/dn hoặc /dk)
+// - Tọa độ 2: Sảnh chính chọn cụm (/menu)
+const LOBBY_AUTH_COORD = { x: 4.50, y: 119.00, z: 3.50, tolXZ: 2.0, tolY: 3.0 };
+const LOBBY_MENU_COORD = { x: 0.50, y: 41.00, z: 0.80, tolXZ: 2.0, tolY: 3.0 };
+const MENU_RETRY_ATTEMPTS = 3;
+const MENU_RETRY_INTERVAL_MS = 2000;
+const MAX_LOBBY_MENU_CYCLES = 5;
+
+function isNearCoord(pos, target) {
+  if (!pos || !target) return false;
+  return (
+    Math.abs(pos.x - target.x) <= target.tolXZ &&
+    Math.abs(pos.y - target.y) <= target.tolY &&
+    Math.abs(pos.z - target.z) <= target.tolXZ
+  );
+}
+
 // Hàm loại bỏ mã màu Minecraft (§a, &a, &#RRGGBB, §x..., v.v.)
 function cleanMinecraftText(text) {
   if (!text) return '';
@@ -412,6 +430,11 @@ class PersistentBot extends EventEmitter {
     // Trạng thái AFK và Ready Check
     this.afkRoutineRunning = false;
     this.afkTimers = [];
+    this.menuRoutineSeq = 0;
+    this.pendingRegisterPrompt = false;
+    this.lastAuthTime = 0;
+    this.lastAuthMode = '';
+    this.lastLobbyRoutineAt = 0;
     this.isBotOnline = false;
     this.isReady = false;
 
@@ -536,6 +559,10 @@ class PersistentBot extends EventEmitter {
     this.isMaintenanceKick = false;
     this.antiSpamDelayMs = 0;
     this.hasSocketAttached = false;
+    this.pendingRegisterPrompt = false;
+    this.lastAuthTime = 0;
+    this.lastAuthMode = '';
+    this.lastLobbyRoutineAt = 0;
     const seq = ++this.connectSeq;
     const activeProxy = this.proxyConfig ? { ...this.proxyConfig } : null;
 
@@ -807,35 +834,52 @@ class PersistentBot extends EventEmitter {
       this.scheduleReconnect(reconnectDelayMs, isFastReconnect || antiSpamDelay > 0);
     });
 
-    botRef.once('spawn', () => {
+    let hasInitialSpawned = false;
+    botRef.on('spawn', () => {
       if (this.bot !== botRef) return;
+      const isFirstSpawn = !hasInitialSpawned;
+      hasInitialSpawned = true;
       this.isBotOnline = true;
-      this.isReady = false;
       this.consecutiveProxyErrors = 0;
       this.lastProxyError = '';
       this.antiSpamDelayMs = 0;
-      this.setPhysicsEnabled(true, 'Spawn vào sảnh KingMC');
-      console.log(`[MC-Bot] Đã spawn vào server thành công${this.proxyConfig ? ` (Proxy: ${this.proxyConfig.maskedUrl})` : ''}! Bắt đầu kịch bản AFK.`);
 
-      // Quét toàn bộ người chơi hiện có trong Tablist khi vừa spawn
-      try {
-        if (this.bot.players) {
-          let tabCount = 0;
-          for (const [uname, p] of Object.entries(this.bot.players)) {
-            if (p && p.username && p.skinData && p.skinData.url) {
-              skinHelper.saveSkin(p.username, p.skinData.url, p.skinData.model);
-              tabCount++;
+      if (isFirstSpawn) {
+        this.isReady = false;
+        this.setPhysicsEnabled(true, 'Spawn vào sảnh KingMC');
+        console.log(`[MC-Bot] Đã spawn vào server thành công${this.proxyConfig ? ` (Proxy: ${this.proxyConfig.maskedUrl})` : ''} (Tọa độ: ${this.formatCurrentPos()}).`);
+
+        // Quét toàn bộ người chơi hiện có trong Tablist khi vừa spawn
+        try {
+          if (this.bot.players) {
+            let tabCount = 0;
+            for (const [uname, p] of Object.entries(this.bot.players)) {
+              if (p && p.username && p.skinData && p.skinData.url) {
+                skinHelper.saveSkin(p.username, p.skinData.url, p.skinData.model);
+                tabCount++;
+              }
+            }
+            if (tabCount > 0) {
+              console.log(`[MC-Bot] 🎭 Đã quét và nạp ${tabCount} skin từ Tablist khi vừa vào server.`);
             }
           }
-          if (tabCount > 0) {
-            console.log(`[MC-Bot] 🎭 Đã quét và nạp ${tabCount} skin từ Tablist khi vừa vào server.`);
-          }
+        } catch (err) {
+          console.warn(`[MC-Bot] Lỗi khi quét Tablist ban đầu: ${err.message}`);
         }
-      } catch (err) {
-        console.warn(`[MC-Bot] Lỗi khi quét Tablist ban đầu: ${err.message}`);
       }
 
-      this.startAfkRoutine();
+      const zone = this.getLobbyZone();
+      if (zone === 'auth') {
+        this.resetToLobbyState('Spawn tại Tọa độ 1 (Auth)');
+        this.handleAuthZoneEntered('spawn');
+      } else if (zone === 'menu') {
+        if (!this.afkRoutineRunning || this.isReady) {
+          this.resetToLobbyState('Spawn tại Tọa độ 2 (Sảnh /menu)');
+          this.startMenuLobbyRoutine({ delayBeforeStartMs: MENU_RETRY_INTERVAL_MS, cycleCount: 0, forceRestart: true });
+        }
+      } else if (isFirstSpawn) {
+        console.log(`[MC-Bot] ℹ️ Đang ở khu vực khác (${this.formatCurrentPos()}), chờ chuyển sang Tọa độ 1 hoặc Tọa độ 2...`);
+      }
     });
 
     // Lắng nghe sự kiện người chơi mới vào server để gom skin
@@ -923,86 +967,77 @@ class PersistentBot extends EventEmitter {
         }
       }
 
-      // Khi server báo đã đăng nhập ở Sảnh và bot chưa sẵn sàng trong KingSMP, khởi động lại kịch bản mở /menu
+      // Khi server báo đã đăng nhập/đăng ký thành công ở Sảnh và bot chưa sẵn sàng trong KingSMP
       const isLobbyLoginSuccess = lowerMsg.includes('đăng nhập thành công') ||
         lowerMsg.includes('dang nhap thanh cong') ||
+        lowerMsg.includes('đăng ký thành công') ||
+        lowerMsg.includes('dang ky thanh cong') ||
         lowerMsg.includes('bạn đã đăng nhập') ||
         lowerMsg.includes('ban da dang nhap');
       if (isLobbyLoginSuccess && !this.isReady) {
-        if (!this.lastLobbyRoutineAt || Date.now() - this.lastLobbyRoutineAt > 5000) {
-          this.lastLobbyRoutineAt = Date.now();
-          console.log(`[MC-Bot] ✅ Đã xác nhận vào Sảnh (Đăng nhập thành công). Chuẩn bị mở /menu vào KingSMP...`);
-          this.clearAllTimers();
-          const lobbyAfkTimer = setTimeout(() => {
-            if (!this.isReady && this.isBotOnline) {
-              this.startAfkRoutine();
-            }
-          }, 2500);
-          this.afkTimers.push(lobbyAfkTimer);
+        this.pendingRegisterPrompt = false;
+        const zone = this.getLobbyZone();
+        if (zone === 'menu') {
+          if (!this.afkRoutineRunning) {
+            console.log(`[MC-Bot] ✅ Đã xác nhận vào Tọa độ 2 (${this.formatCurrentPos()}). Chuẩn bị mở /menu vào KingSMP...`);
+            this.startMenuLobbyRoutine({ delayBeforeStartMs: MENU_RETRY_INTERVAL_MS, cycleCount: 0 });
+          }
+        } else {
+          // Chat báo đăng nhập thành công trước khi packet chuyển sang Tọa độ 2 tới -> đợi ngắn kiểm tra lại
+          if (!this.lastLobbyRoutineAt || Date.now() - this.lastLobbyRoutineAt > 3000) {
+            this.lastLobbyRoutineAt = Date.now();
+            console.log(`[MC-Bot] ✅ Đăng nhập thành công tại (${this.formatCurrentPos()}), đang chờ chuyển sang Tọa độ 2...`);
+            const waitCoord2Timer = setTimeout(() => {
+              if (!this.isReady && this.isBotOnline && !this.afkRoutineRunning && this.getLobbyZone() === 'menu') {
+                this.startMenuLobbyRoutine({ delayBeforeStartMs: MENU_RETRY_INTERVAL_MS, cycleCount: 0 });
+              }
+            }, 2500);
+            this.afkTimers.push(waitCoord2Timer);
+          }
         }
         return;
       }
 
-      // Kiểm tra từ khóa "kingmc.vn" kết hợp với check toạ độ (Lobby), bỏ qua thông báo đã đăng nhập / link discord
+      // Kiểm tra từ khóa "kingmc.vn" kết hợp với check Tọa độ 1 (Auth) và Tọa độ 2 (Sảnh /menu)
       const isAlreadyLoggedInNotice = isLobbyLoginSuccess || lowerMsg.includes('discord.kingmc.vn');
       if (lowerMsg.includes('kingmc.vn') && !isAlreadyLoggedInNotice) {
-        const pos = this.bot.entity ? this.bot.entity.position : null;
-        let isLobby = false;
-
-        if (pos) {
-           const dx = Math.abs(pos.x - 0.50);
-           const dy = Math.abs(pos.y - 41.00);
-           const dz = Math.abs(pos.z - 0.80);
-           // Sai số khoảng 2 block
-           if (dx <= 2.0 && dy <= 2.0 && dz <= 2.0) {
-              isLobby = true;
-           } else {
-              console.log(`[MC-Bot] Có chữ kingmc.vn nhưng Toạ độ không phải Lobby (${pos.x.toFixed(1)}, ${pos.y.toFixed(1)}, ${pos.z.toFixed(1)}). Bỏ qua...`);
-           }
-        }
-
-        if (isLobby) {
-          this.setPhysicsEnabled(true, 'Phát hiện bị chuyển về Lobby');
-          if (!this.lastAuthTime || Date.now() - this.lastAuthTime > 5000) {
-            this.lastAuthTime = Date.now();
-            console.log(`[MC-Bot] ⚠️ Đã xác nhận đang ở Lobby (Toạ độ + chat). Chuyển bot sang trạng thái BẬN và gõ /dn...`);
-            
-            this.isReady = false; // Đặt bot ở trạng thái bận
-            this.clearAllTimers(); // Hủy các timer AFK cũ
-  
-            if (this.statsPromiseReject) {
-              this.statsPromiseReject(new Error('Bot bị chuyển về lobby (yêu cầu đăng nhập lại).'));
-              this.cleanupStatsState();
-            }
-  
-            if (this.credentials.password) {
-              this.bot.chat(`/dn ${this.credentials.password}`);
-              
-              // Đợi 2.5s rồi khởi chạy lại kịch bản AFK (gõ /menu, click slot 24, /warp afk)
-              const afkTimer = setTimeout(() => {
-                console.log(`[MC-Bot] Đã xong gõ /dn. Bắt đầu lại kịch bản click GUI chọn server...`);
-                this.startAfkRoutine();
-              }, 2500);
-              this.afkTimers.push(afkTimer);
-            }
-          }
+        const zone = this.getLobbyZone();
+        if (zone === 'auth') {
+          this.resetToLobbyState('Phát hiện chuyển về Tọa độ 1 (Auth)');
+          this.handleAuthZoneEntered('chat_kingmc');
+        } else if (zone === 'menu') {
+          this.resetToLobbyState('Phát hiện chuyển về Tọa độ 2 (Lobby)');
+          this.startMenuLobbyRoutine({ delayBeforeStartMs: MENU_RETRY_INTERVAL_MS, cycleCount: 0, forceRestart: true });
+        } else {
+          console.log(`[MC-Bot] Có chữ kingmc.vn nhưng Toạ độ không phải Lobby (${this.formatCurrentPos()}). Bỏ qua...`);
         }
         return;
       }
 
-      // Tự động Login/Register tiêu chuẩn
-      if (this.credentials.password) {
-        if (lowerMsg.includes('/dk') || lowerMsg.includes('dang ky bang lenh') || lowerMsg.includes('dang ky') || lowerMsg.includes('/register')) {
-          if (!this.lastAuthTime || Date.now() - this.lastAuthTime > 3000) {
-            console.log(`[MC-Bot] Server yêu cầu đăng ký. Gửi lệnh /register...`);
-            this.bot.chat(`/register ${this.credentials.password} ${this.credentials.password}`);
-            this.lastAuthTime = Date.now();
-          }
-        } else if (lowerMsg.includes('/dn') || lowerMsg.includes('vui long') || lowerMsg.includes('dang nhap') || lowerMsg.includes('/login')) {
-          if (!this.lastAuthTime || Date.now() - this.lastAuthTime > 3000) {
-            console.log(`[MC-Bot] Server yêu cầu đăng nhập. Gửi lệnh /login...`);
-            this.bot.chat(`/login ${this.credentials.password}`);
-            this.lastAuthTime = Date.now();
+      // Tự động Login/Register theo yêu cầu của server (ưu tiên Tọa độ 1 hoặc khi chưa vào KingSMP)
+      if (this.credentials.password && !this.isReady) {
+        const asksRegister =
+          lowerMsg.includes('/dk') ||
+          lowerMsg.includes('dang ky bang lenh') ||
+          lowerMsg.includes('đăng ký với lệnh') ||
+          lowerMsg.includes('dang ky voi lenh') ||
+          lowerMsg.includes('/register');
+        const asksLogin =
+          lowerMsg.includes('/dn') ||
+          lowerMsg.includes('đăng nhập bằng lệnh') ||
+          lowerMsg.includes('dang nhap bang lenh') ||
+          lowerMsg.includes('đăng nhập với lệnh') ||
+          lowerMsg.includes('bạn cần đăng nhập') ||
+          lowerMsg.includes('ban can dang nhap') ||
+          lowerMsg.includes('/login');
+
+        if (asksRegister) {
+          this.pendingRegisterPrompt = true;
+          this.sendAuthCommand('dk', 'Server yêu cầu đăng ký (/dk)');
+        } else if (asksLogin) {
+          const sent = this.sendAuthCommand('dn', 'Server yêu cầu đăng nhập (/dn)');
+          if (sent && this.getLobbyZone() === 'menu' && !this.afkRoutineRunning) {
+            this.startMenuLobbyRoutine({ delayBeforeStartMs: 2500, cycleCount: 0 });
           }
         }
       }
@@ -1254,38 +1289,144 @@ class PersistentBot extends EventEmitter {
 
   clearAllTimers() {
     this.afkRoutineRunning = false;
+    this.menuRoutineSeq++;
     for (const t of this.afkTimers) {
       clearTimeout(t);
     }
     this.afkTimers = [];
   }
 
-  startAfkRoutine() {
+  formatCurrentPos() {
+    const pos = this.bot && this.bot.entity ? this.bot.entity.position : null;
+    return pos ? `${pos.x.toFixed(2)}, ${pos.y.toFixed(2)}, ${pos.z.toFixed(2)}` : 'N/A';
+  }
+
+  getLobbyZone() {
+    const pos = this.bot && this.bot.entity ? this.bot.entity.position : null;
+    if (!pos) return 'unknown';
+    if (isNearCoord(pos, LOBBY_AUTH_COORD)) return 'auth';
+    if (isNearCoord(pos, LOBBY_MENU_COORD)) return 'menu';
+    return 'other';
+  }
+
+  resetToLobbyState(reason = '') {
+    this.setPhysicsEnabled(true, reason || 'Đang ở khu vực Lobby');
+    this.isReady = false;
+    this.clearAllTimers();
+    if (this.statsPromiseReject) {
+      this.statsPromiseReject(new Error('Bot bị chuyển về lobby (yêu cầu đăng nhập lại).'));
+      this.cleanupStatsState();
+    }
+  }
+
+  sendAuthCommand(mode = 'dn', reason = '') {
+    if (!this.bot || !this.isBotOnline || !this.credentials.password) return false;
+    const now = Date.now();
+    const isSwitchingToRegister = mode === 'dk' && this.lastAuthMode !== 'dk';
+    if (!isSwitchingToRegister && this.lastAuthTime && now - this.lastAuthTime < 2500) {
+      return false;
+    }
+
+    this.lastAuthTime = now;
+    this.lastAuthMode = mode;
+    if (mode === 'dk') {
+      console.log(`[MC-Bot] 🔐 ${reason || 'Tọa độ 1'} -> Gửi lệnh /dk...`);
+      this.bot.chat(`/dk ${this.credentials.password} ${this.credentials.password}`);
+    } else {
+      console.log(`[MC-Bot] 🔐 ${reason || 'Tọa độ 1'} -> Gửi lệnh /dn...`);
+      this.bot.chat(`/dn ${this.credentials.password}`);
+    }
+    return true;
+  }
+
+  handleAuthZoneEntered(source = '') {
+    if (!this.bot || !this.isBotOnline) return;
+    console.log(`[MC-Bot] 📍 Đang ở Tọa độ 1 (${this.formatCurrentPos()}) [${source}]. Chờ xác thực /dn hoặc /dk...`);
+
+    const authFallbackTimer = setTimeout(() => {
+      if (!this.bot || !this.isBotOnline || this.isReady) return;
+      if (this.getLobbyZone() !== 'auth') return;
+      const mode = this.pendingRegisterPrompt ? 'dk' : 'dn';
+      this.sendAuthCommand(mode, 'Chủ động xác thực tại Tọa độ 1');
+    }, 1500);
+    this.afkTimers.push(authFallbackTimer);
+  }
+
+  startMenuLobbyRoutine({ delayBeforeStartMs = MENU_RETRY_INTERVAL_MS, cycleCount = 0, forceRestart = false } = {}) {
+    if (!this.bot || !this.isBotOnline) return;
+    if (this.afkRoutineRunning && !forceRestart && cycleCount === 0) {
+      return;
+    }
+
     this.clearAllTimers();
     this.afkRoutineRunning = true;
     this.isReady = false;
-    console.log(`[MC-Bot] Đang khởi động kịch bản AFK. Sẽ gõ lệnh /menu sau 7 giây nữa...`);
+    const routineSeq = ++this.menuRoutineSeq;
+
+    console.log(
+      `[MC-Bot] 📍 Đã vào Tọa độ 2 (${this.formatCurrentPos()}). Sẽ mở /menu sau ${Math.round(delayBeforeStartMs / 1000)}s ` +
+      `(thử ${MENU_RETRY_ATTEMPTS} lần, mỗi lần ${MENU_RETRY_INTERVAL_MS / 1000}s; chu kỳ ${cycleCount + 1}/${MAX_LOBBY_MENU_CYCLES})...`
+    );
 
     const openMenuAndJoin = async () => {
-      if (!this.afkRoutineRunning || !this.bot || !this.isBotOnline) return;
+      if (routineSeq !== this.menuRoutineSeq || !this.afkRoutineRunning || !this.bot || !this.isBotOnline) return;
+
+      const currentZone = this.getLobbyZone();
+      if (currentZone === 'auth') {
+        this.handleAuthZoneEntered('menu_check_redirect');
+        return;
+      }
+      if (currentZone !== 'menu') {
+        console.log(`[MC-Bot] ℹ️ Tọa độ hiện tại (${this.formatCurrentPos()}) không phải Tọa độ 2, bỏ qua mở /menu.`);
+        return;
+      }
 
       let menuWindow = this.bot.currentWindow;
-      let retries = 0;
+      for (let attempt = 1; attempt <= MENU_RETRY_ATTEMPTS && !menuWindow; attempt++) {
+        if (routineSeq !== this.menuRoutineSeq || !this.afkRoutineRunning || !this.bot || !this.isBotOnline) return;
+        if (this.getLobbyZone() !== 'menu') {
+          console.log(`[MC-Bot] ℹ️ Bot đã rời Tọa độ 2 (${this.formatCurrentPos()}), dừng thử /menu.`);
+          return;
+        }
 
-      while (!menuWindow && retries < 5 && this.afkRoutineRunning && this.isBotOnline) {
-        retries++;
-        console.log(`[MC-Bot] Đang gõ /menu (Lần ${retries})...`);
+        const attemptStart = Date.now();
+        console.log(`[MC-Bot] Đang gõ /menu tại Tọa độ 2 (Lần ${attempt}/${MENU_RETRY_ATTEMPTS})...`);
         this.bot.chat('/menu');
-        menuWindow = await waitForGuiUpdate(this.bot, 2500);
+        menuWindow = await waitForGuiUpdate(this.bot, MENU_RETRY_INTERVAL_MS);
         if (!menuWindow) menuWindow = this.bot.currentWindow;
-        if (!menuWindow) {
-          console.log(`[MC-Bot] Chưa thấy menu mở, đợi 2.5 giây rồi thử lại...`);
-          await new Promise(r => setTimeout(r, 2500));
+
+        if (!menuWindow && attempt < MENU_RETRY_ATTEMPTS) {
+          const remainingMs = Math.max(0, MENU_RETRY_INTERVAL_MS - (Date.now() - attemptStart));
+          if (remainingMs > 0) {
+            await new Promise(r => setTimeout(r, remainingMs));
+          }
         }
       }
 
+      if (routineSeq !== this.menuRoutineSeq || !this.afkRoutineRunning || !this.bot || !this.isBotOnline) return;
+
       if (!menuWindow) {
-        console.error(`[MC-Bot] ❌ Không thể mở /menu sau 5 lần thử!`);
+        if (this.getLobbyZone() === 'auth') {
+          this.handleAuthZoneEntered('menu_failed_in_auth');
+          return;
+        }
+        if (cycleCount + 1 >= MAX_LOBBY_MENU_CYCLES) {
+          console.error(`[MC-Bot] ❌ Không mở được /menu sau ${MAX_LOBBY_MENU_CYCLES} chu kỳ (/dn + 3 lần /menu). Đang kết nối lại...`);
+          this.bot.end('Stuck at Lobby menu after max /dn retry cycles');
+          return;
+        }
+
+        console.warn(`[MC-Bot] ⚠️ Không mở được /menu sau ${MENU_RETRY_ATTEMPTS} lần thử tại Tọa độ 2. Đang gõ /dn rồi làm lại...`);
+        this.sendAuthCommand(this.pendingRegisterPrompt ? 'dk' : 'dn', 'Retry /dn sau khi /menu thất bại 3 lần');
+        const retryCycleTimer = setTimeout(() => {
+          if (!this.bot || !this.isBotOnline || this.isReady) return;
+          this.startMenuLobbyRoutine({
+            delayBeforeStartMs: 2500,
+            cycleCount: cycleCount + 1,
+            forceRestart: true
+          });
+        }, 2000);
+        this.afkTimers.push(retryCycleTimer);
         return;
       }
 
@@ -1297,7 +1438,22 @@ class PersistentBot extends EventEmitter {
       }
 
       const delay3 = setTimeout(() => {
-        if (!this.afkRoutineRunning || !this.bot || !this.isBotOnline) return;
+        if (routineSeq !== this.menuRoutineSeq || !this.afkRoutineRunning || !this.bot || !this.isBotOnline) return;
+        const zoneAfterClick = this.getLobbyZone();
+        if (zoneAfterClick === 'auth') {
+          this.handleAuthZoneEntered('after_menu_click');
+          return;
+        }
+        if (zoneAfterClick === 'menu') {
+          console.warn(`[MC-Bot] ⚠️ Sau khi click KingSMP vẫn ở Tọa độ 2. Đang /dn và làm lại...`);
+          this.sendAuthCommand(this.pendingRegisterPrompt ? 'dk' : 'dn', 'Vẫn ở Tọa độ 2 sau khi click menu');
+          this.startMenuLobbyRoutine({
+            delayBeforeStartMs: 2500,
+            cycleCount: Math.min(cycleCount + 1, MAX_LOBBY_MENU_CYCLES - 1),
+            forceRestart: true
+          });
+          return;
+        }
         this.scanTablistSkins();
         this.performRtp();
       }, 6000);
@@ -1306,8 +1462,18 @@ class PersistentBot extends EventEmitter {
 
     const delay1 = setTimeout(() => {
       openMenuAndJoin();
-    }, 7000);
+    }, delayBeforeStartMs);
     this.afkTimers.push(delay1);
+  }
+
+  startAfkRoutine() {
+    const zone = this.getLobbyZone();
+    if (zone === 'auth') {
+      this.resetToLobbyState('startAfkRoutine tại Tọa độ 1');
+      this.handleAuthZoneEntered('startAfkRoutine');
+      return;
+    }
+    this.startMenuLobbyRoutine({ delayBeforeStartMs: MENU_RETRY_INTERVAL_MS, cycleCount: 0, forceRestart: true });
   }
 
   scanTablistSkins() {

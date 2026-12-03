@@ -73,11 +73,24 @@ function getRandomRegion(allowedRegions = DEFAULT_REGIONS, excludeRegion = '') {
 }
 
 /**
+ * Nhận diện tài khoản đang giữ vai trò Master để tránh xoay nhầm khi rotate Worker
+ */
+function isMasterRenderAccount(acc) {
+  if (!acc) return false;
+  const id = String(acc.accountId || '').toLowerCase();
+  const url = String(acc.activeServiceUrl || '').toLowerCase();
+  return id === 'render_acc_01' || id === 'render_acc_02' || url.includes('-master-');
+}
+
+/**
  * Lấy danh sách tài khoản Render từ MongoDB
  */
-async function getAccounts() {
+async function getAccounts({ includeMasters = false } = {}) {
   const accounts = await getAllRenderAccounts();
-  return accounts.filter(acc => acc.isActive && acc.apiKey);
+  const active = accounts.filter(acc => acc.isActive && acc.apiKey);
+  if (includeMasters) return active;
+  const workerOnly = active.filter(acc => !isMasterRenderAccount(acc));
+  return workerOnly.length > 0 ? workerOnly : active;
 }
 
 /**
@@ -186,7 +199,7 @@ async function createWorkerService(account, options = {}) {
     mcServerPort
   } = options;
 
-  const repo = account.repo || process.env.GITHUB_REPO || 'https://github.com/luuhuubinh/botCheckStatsKingMC';
+  const repo = account.repo || process.env.GITHUB_REPO || 'https://github.com/LHB16/CheckStatsKingMC';
   const branch = account.branch || process.env.GIT_BRANCH || 'wispbyte';
   const serviceName = `kingmc-worker-${Math.random().toString(36).substring(2, 7)}`;
 
@@ -198,6 +211,7 @@ async function createWorkerService(account, options = {}) {
     { key: 'WORKER_SECRET', value: String(workerSecret || process.env.WORKER_SECRET || '') },
     { key: 'MC_SERVER_HOSTS', value: String(mcServerHosts || process.env.MC_SERVER_HOSTS || 'sgp.kingmc.vn,kingmc.vn') },
     { key: 'MC_SERVER_PORT', value: String(mcServerPort || process.env.MC_SERVER_PORT || '25565') },
+    { key: 'PUPPETEER_SKIP_DOWNLOAD', value: 'true' },
     { key: 'NODE_ENV', value: 'production' }
   ];
 
