@@ -923,12 +923,28 @@ class PersistentBot extends EventEmitter {
         }
       }
 
-      // Kiểm tra từ khóa "kingmc.vn" kết hợp với check toạ độ (Lobby), bỏ qua thông báo đã đăng nhập / link discord
-      const isAlreadyLoggedInNotice = lowerMsg.includes('đăng nhập thành công') ||
+      // Khi server báo đã đăng nhập ở Sảnh và bot chưa sẵn sàng trong KingSMP, khởi động lại kịch bản mở /menu
+      const isLobbyLoginSuccess = lowerMsg.includes('đăng nhập thành công') ||
         lowerMsg.includes('dang nhap thanh cong') ||
         lowerMsg.includes('bạn đã đăng nhập') ||
-        lowerMsg.includes('ban da dang nhap') ||
-        lowerMsg.includes('discord.kingmc.vn');
+        lowerMsg.includes('ban da dang nhap');
+      if (isLobbyLoginSuccess && !this.isReady) {
+        if (!this.lastLobbyRoutineAt || Date.now() - this.lastLobbyRoutineAt > 5000) {
+          this.lastLobbyRoutineAt = Date.now();
+          console.log(`[MC-Bot] ✅ Đã xác nhận vào Sảnh (Đăng nhập thành công). Chuẩn bị mở /menu vào KingSMP...`);
+          this.clearAllTimers();
+          const lobbyAfkTimer = setTimeout(() => {
+            if (!this.isReady && this.isBotOnline) {
+              this.startAfkRoutine();
+            }
+          }, 2500);
+          this.afkTimers.push(lobbyAfkTimer);
+        }
+        return;
+      }
+
+      // Kiểm tra từ khóa "kingmc.vn" kết hợp với check toạ độ (Lobby), bỏ qua thông báo đã đăng nhập / link discord
+      const isAlreadyLoggedInNotice = isLobbyLoginSuccess || lowerMsg.includes('discord.kingmc.vn');
       if (lowerMsg.includes('kingmc.vn') && !isAlreadyLoggedInNotice) {
         const pos = this.bot.entity ? this.bot.entity.position : null;
         let isLobby = false;
