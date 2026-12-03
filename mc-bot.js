@@ -425,6 +425,7 @@ class PersistentBot extends EventEmitter {
     this.isProcessingAh = false;
     this.isIpLimited = false;
     this.isMaintenanceKick = false;
+    this.antiSpamDelayMs = 0;
 
     // Mặc định ẩn spam [MC-Bot Chat] trên môi trường Wispbyte (/home/container) hoặc khi bật HIDE_CHAT_LOG=true
     const isWispbyteEnv = process.env.IS_WISPBYTE === 'true' || require('fs').existsSync('/home/container');
@@ -533,6 +534,7 @@ class PersistentBot extends EventEmitter {
     this.isReady = false;
     this.isIpLimited = false;
     this.isMaintenanceKick = false;
+    this.antiSpamDelayMs = 0;
     this.hasSocketAttached = false;
     const seq = ++this.connectSeq;
     const activeProxy = this.proxyConfig ? { ...this.proxyConfig } : null;
@@ -755,6 +757,12 @@ class PersistentBot extends EventEmitter {
           reason: cleanReason
         });
       } else {
+        const spamMatch = cleanReason.match(/(?:chờ|cho|wait)\s*(\d+)\s*(?:giây|giay|s)/i);
+        if (spamMatch && (lowerReason.includes('spam') || lowerReason.includes('vào lại'))) {
+          const waitSec = parseInt(spamMatch[1], 10);
+          this.antiSpamDelayMs = (waitSec + 3) * 1000;
+          console.warn(`[MC-Bot] ⏳ Phát hiện Anti-Spam từ server. Chờ ${waitSec + 3} giây trước khi kết nối lại...`);
+        }
         this.emit('notifyAdmin', `⚠️ **Worker [\`${this.credentials.username}\`]** bị kick khỏi server! Lý do: \`${cleanReason}\``);
       }
     });
@@ -770,12 +778,19 @@ class PersistentBot extends EventEmitter {
       this.fastReconnectOnce = false;
       this.suppressNextDisconnectAlert = false;
 
-      const reconnectDelayMs = isFastReconnect
-        ? 1500
-        : (this.isMaintenanceKick ? 10 * 60 * 1000 : (this.isIpLimited ? 60000 : 10000));
-      const waitLabel = isFastReconnect
-        ? '1.5 giây (đổi Proxy)'
-        : (this.isMaintenanceKick ? '10 phút (chờ bảo trì)' : `${Math.round(reconnectDelayMs / 1000)} giây`);
+      const antiSpamDelay = this.antiSpamDelayMs || 0;
+      this.antiSpamDelayMs = 0;
+
+      const reconnectDelayMs = antiSpamDelay > 0
+        ? antiSpamDelay
+        : (isFastReconnect
+          ? 1500
+          : (this.isMaintenanceKick ? 10 * 60 * 1000 : (this.isIpLimited ? 60000 : 10000)));
+      const waitLabel = antiSpamDelay > 0
+        ? `${Math.round(antiSpamDelay / 1000)} giây (chờ Anti-Spam)`
+        : (isFastReconnect
+          ? '1.5 giây (đổi Proxy)'
+          : (this.isMaintenanceKick ? '10 phút (chờ bảo trì)' : `${Math.round(reconnectDelayMs / 1000)} giây`));
       console.log(`[MC-Bot] Mất kết nối. Đang lên lịch Reconnect sau ${waitLabel}...`);
       if (!this.isMaintenanceKick && !suppressAlert) {
         this.emit('notifyAdmin', `🔴 **Worker [\`${this.credentials.username}\`]** mất kết nối. Đang chờ reconnect sau ${waitLabel}...`);
@@ -789,7 +804,7 @@ class PersistentBot extends EventEmitter {
         this.cleanupStatsState();
       }
 
-      this.scheduleReconnect(reconnectDelayMs, isFastReconnect);
+      this.scheduleReconnect(reconnectDelayMs, isFastReconnect || antiSpamDelay > 0);
     });
 
     botRef.once('spawn', () => {
@@ -798,6 +813,7 @@ class PersistentBot extends EventEmitter {
       this.isReady = false;
       this.consecutiveProxyErrors = 0;
       this.lastProxyError = '';
+      this.antiSpamDelayMs = 0;
       this.setPhysicsEnabled(true, 'Spawn vào sảnh KingMC');
       console.log(`[MC-Bot] Đã spawn vào server thành công${this.proxyConfig ? ` (Proxy: ${this.proxyConfig.maskedUrl})` : ''}! Bắt đầu kịch bản AFK.`);
 
@@ -907,8 +923,13 @@ class PersistentBot extends EventEmitter {
         }
       }
 
-      // Kiểm tra từ khóa "kingmc.vn" kết hợp với check toạ độ (Lobby)
-      if (lowerMsg.includes('kingmc.vn')) {
+      // Kiểm tra từ khóa "kingmc.vn" kết hợp với check toạ độ (Lobby), bỏ qua thông báo đã đăng nhập / link discord
+      const isAlreadyLoggedInNotice = lowerMsg.includes('đăng nhập thành công') ||
+        lowerMsg.includes('dang nhap thanh cong') ||
+        lowerMsg.includes('bạn đã đăng nhập') ||
+        lowerMsg.includes('ban da dang nhap') ||
+        lowerMsg.includes('discord.kingmc.vn');
+      if (lowerMsg.includes('kingmc.vn') && !isAlreadyLoggedInNotice) {
         const pos = this.bot.entity ? this.bot.entity.position : null;
         let isLobby = false;
 
@@ -1224,6 +1245,7 @@ class PersistentBot extends EventEmitter {
   }
 
   startAfkRoutine() {
+    this.clearAllTimers();
     this.afkRoutineRunning = true;
     this.isReady = false;
     console.log(`[MC-Bot] Đang khởi động kịch bản AFK. Sẽ gõ lệnh /menu sau 7 giây nữa...`);
