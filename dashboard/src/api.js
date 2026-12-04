@@ -67,6 +67,14 @@ export const api = {
   toggleWorker: (id) => apiFetch(`/api/workers/${encodeURIComponent(id)}/toggle`, {
     method: 'PUT'
   }),
+  setWorkerPower: (id, enabled) => apiFetch(`/api/workers/${encodeURIComponent(id)}/power`, {
+    method: 'POST',
+    body: JSON.stringify({ enabled: Boolean(enabled) })
+  }),
+  setAllWorkersPower: (enabled) => apiFetch('/api/workers-power-all', {
+    method: 'POST',
+    body: JSON.stringify({ enabled: Boolean(enabled) })
+  }),
   pingWorker: (id) => apiFetch(`/api/workers/${encodeURIComponent(id)}/ping`, {
     method: 'POST'
   }),

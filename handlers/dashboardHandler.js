@@ -193,8 +193,10 @@ async function handleDashboardRequest(req, res, context) {
       try {
         const workers = await queueDispatcher.getAllWorkersStatus();
         const activeWorkers = workers.filter(w => w.isActive !== false);
+        const pausedWorkers = workers.filter(w => w.isActive === false || w.paused);
         const onlineWorkers = activeWorkers.filter(w => w.online);
         const busyWorkers = activeWorkers.filter(w => w.busy);
+        const processOnlineCount = workers.filter(w => w.processOnline).length;
 
         const players = await trackerHelper.getAllPlayersDetailed();
         const activePlayers = players.filter(p => p.isTracking);
@@ -223,6 +225,8 @@ async function handleDashboardRequest(req, res, context) {
             workers: {
               total: workers.length,
               active: activeWorkers.length,
+              paused: pausedWorkers.length,
+              processOnline: processOnlineCount,
               online: onlineWorkers.length,
               busy: busyWorkers.length,
               offline: activeWorkers.length - onlineWorkers.length
@@ -292,13 +296,18 @@ async function handleDashboardRequest(req, res, context) {
         }
       }
 
-      // PUT /api/workers/:id/toggle
-      if (action === 'toggle' && (method === 'PUT' || method === 'POST')) {
+      // PUT / POST /api/workers/:id/toggle (hoặc /power)
+      if ((action === 'toggle' || action === 'power') && (method === 'PUT' || method === 'POST')) {
         try {
-          const updated = await queueDispatcher.toggleWorkerActive(workerId);
+          const body = await parseJsonBody(req).catch(() => ({}));
+          const updated = typeof body.enabled === 'boolean'
+            ? await queueDispatcher.setWorkerActive(workerId, body.enabled, 'Điều khiển Bật/Tắt Bot từ Dashboard')
+            : await queueDispatcher.toggleWorkerActive(workerId);
           return sendJson(res, 200, {
             success: true,
-            message: 'Đã chuyển đổi trạng thái Worker',
+            message: updated.isActive
+              ? `Đã BẬT lại kết nối Bot vào server cho "${updated.name || workerId}".`
+              : `Đã TẮT kết nối Bot khỏi server cho "${updated.name || workerId}" (Worker vẫn đang chạy).`,
             data: updated
           });
         } catch (err) {
@@ -332,6 +341,30 @@ async function handleDashboardRequest(req, res, context) {
         } catch (err) {
           return sendJson(res, 400, { success: false, error: err.message });
         }
+      }
+    }
+
+    // POST /api/workers-power-all (Bật hoặc Tắt kết nối Bot hàng loạt cho tất cả Workers)
+    if (pathname === '/api/workers-power-all' && method === 'POST') {
+      try {
+        const body = await parseJsonBody(req);
+        if (typeof body.enabled !== 'boolean') {
+          return sendJson(res, 400, { success: false, error: 'Thiếu tham số enabled (true/false).' });
+        }
+        const resData = await queueDispatcher.setAllWorkersActive(
+          body.enabled,
+          body.enabled ? 'Dashboard bật tất cả Worker Bot' : 'Dashboard tắt tất cả Worker Bot'
+        );
+        return sendJson(res, 200, {
+          success: true,
+          enabled: resData.enabled,
+          message: resData.enabled
+            ? `Đã gửi lệnh BẬT lại Bot vào server cho ${resData.successCount}/${resData.total} Worker.`
+            : `Đã gửi lệnh TẮT Bot khỏi server cho ${resData.successCount}/${resData.total} Worker (tiến trình Worker vẫn chạy).`,
+          data: resData
+        });
+      } catch (err) {
+        return sendJson(res, 500, { success: false, error: err.message });
       }
     }
 

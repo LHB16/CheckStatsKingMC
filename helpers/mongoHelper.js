@@ -34,9 +34,10 @@ function setupWorkerModel() {
     url: { type: String, required: true, unique: true },
     secret: { type: String, default: '' },
     isActive: { type: Boolean, default: true, index: true },
+    processOnline: { type: Boolean, default: false },
     status: { 
       type: String, 
-      enum: ['online', 'offline', 'busy', 'error', 'unknown'], 
+      enum: ['online', 'offline', 'busy', 'paused', 'error', 'unknown'], 
       default: 'unknown' 
     },
     latency: { type: Number, default: -1 },

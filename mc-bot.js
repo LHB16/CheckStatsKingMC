@@ -462,6 +462,8 @@ class PersistentBot extends EventEmitter {
     this.lastLobbyRoutineAt = 0;
     this.isBotOnline = false;
     this.isReady = false;
+    this.isPaused = false;
+    this.pausedReason = '';
 
     // Trạng thái Yêu cầu (Stats / Bal / Order)
     this.statsPromiseResolve = null;
@@ -537,6 +539,11 @@ class PersistentBot extends EventEmitter {
 
     console.log(`[MC-Bot] 🌐 Chuyển đổi Proxy: [${oldLabel}] ➔ [${newLabel}]${reason ? ` (${reason})` : ''}`);
 
+    if (this.isPaused) {
+      console.log('[MC-Bot] ⏸️ Đã lưu cấu hình Proxy mới (Bot đang ở chế độ TẠM TẮT nên chưa kết nối vào server).');
+      return true;
+    }
+
     if (reconnect) {
       this.connectSeq++;
 
@@ -603,9 +610,100 @@ class PersistentBot extends EventEmitter {
   }
 
   /**
+   * Tạm tắt kết nối Minecraft Bot khỏi server (tiến trình Worker vẫn tiếp tục chạy)
+   */
+  stopBot(reason = 'Tắt kết nối Bot từ Master') {
+    const wasPaused = this.isPaused && !this.bot && !this.reconnectTimeout;
+    this.isPaused = true;
+    this.pausedReason = reason || 'Tắt kết nối Bot từ Master';
+    this.connectSeq++;
+
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
+    this.clearAllTimers();
+
+    this.fastReconnectOnce = false;
+    this.suppressNextDisconnectAlert = true;
+    this.isBotOnline = false;
+    this.isReady = false;
+
+    if (this.statsPromiseReject) {
+      this.statsPromiseReject(new Error('Bot đã được tạm tắt kết nối khỏi server theo lệnh từ Master.'));
+      this.cleanupStatsState();
+    }
+
+    if (this.bot) {
+      const oldBot = this.bot;
+      const hadSocket = this.hasSocketAttached;
+      this.bot = null;
+      this.hasSocketAttached = false;
+      try {
+        if (hadSocket) {
+          oldBot.end(this.pausedReason);
+        } else if (oldBot._client && typeof oldBot._client.end === 'function') {
+          oldBot._client.end(this.pausedReason);
+        }
+      } catch (e) {}
+    }
+
+    if (!wasPaused) {
+      console.log(`[MC-Bot] ⏸️ Đã TẮT kết nối Bot [${this.credentials?.username || 'N/A'}] khỏi server (${this.pausedReason}). Tiến trình Worker vẫn đang chạy.`);
+    }
+
+    return {
+      paused: true,
+      username: this.credentials?.username || ''
+    };
+  }
+
+  /**
+   * Bật lại kết nối Minecraft Bot vào server
+   */
+  startBot(reason = 'Bật lại kết nối Bot từ Master') {
+    const wasPaused = this.isPaused;
+    this.isPaused = false;
+    this.pausedReason = '';
+    this.suppressNextDisconnectAlert = false;
+    this.isIpLimited = false;
+    this.isMaintenanceKick = false;
+    this.antiSpamDelayMs = 0;
+
+    if (!this.bot) {
+      console.log(`[MC-Bot] ▶️ Đã BẬT lại kết nối Bot [${this.credentials?.username || 'N/A'}] vào server (${reason}).`);
+      this.connect();
+    } else if (wasPaused) {
+      console.log(`[MC-Bot] ▶️ Đã mở khóa chế độ Tạm tắt cho Bot [${this.credentials?.username || 'N/A'}] (${reason}).`);
+    }
+
+    return {
+      paused: false,
+      username: this.credentials?.username || ''
+    };
+  }
+
+  /**
+   * Đặt trạng thái Bật / Tắt kết nối Minecraft Bot
+   */
+  setBotEnabled(enabled, reason = '') {
+    if (!enabled) {
+      return this.stopBot(reason || 'Tắt kết nối Bot từ Master');
+    }
+    if (this.isPaused || (!this.bot && !this.reconnectTimeout)) {
+      return this.startBot(reason || 'Bật lại kết nối Bot từ Master');
+    }
+    return {
+      paused: false,
+      alreadyRunning: true,
+      username: this.credentials?.username || ''
+    };
+  }
+
+  /**
    * Khởi động lại kết nối Minecraft Bot (tùy chọn giữ nguyên hoặc đổi tên + mật khẩu ngẫu nhiên mới)
    */
-  restart({ changeName = false, reason = 'Manual restart' } = {}) {
+  restart({ changeName = false, reason = 'Manual restart', forceStart = false } = {}) {
     const isRename = Boolean(changeName);
     const previousUsername = this.credentials?.username || '';
     let currentUsername = previousUsername;
@@ -617,6 +715,18 @@ class PersistentBot extends EventEmitter {
       this.emit('credentialsSyncRequested', { username: currentUsername });
     }
 
+    if (this.isPaused && !forceStart) {
+      console.log(`[MC-Bot] ⏸️ Nhận lệnh restart (${reason}) khi Bot đang TẠM TẮT -> giữ nguyên trạng thái ngắt khỏi server.`);
+      return {
+        changeName: isRename,
+        previousUsername,
+        username: currentUsername,
+        paused: true
+      };
+    }
+
+    this.isPaused = false;
+    this.pausedReason = '';
     this.isIpLimited = false;
     this.isMaintenanceKick = false;
     this.antiSpamDelayMs = 0;
@@ -664,6 +774,10 @@ class PersistentBot extends EventEmitter {
   }
 
   connect() {
+    if (this.isPaused) {
+      console.log('[MC-Bot] ⏸️ Bot đang ở chế độ TẠM TẮT (Paused), bỏ qua kết nối vào server.');
+      return;
+    }
     if (this.reconnectTimeout) {
       clearTimeout(this.reconnectTimeout);
       this.reconnectTimeout = null;
@@ -943,7 +1057,7 @@ class PersistentBot extends EventEmitter {
     });
 
     botRef.on('end', (reason) => {
-      if (this.bot !== botRef) return;
+      if (this.bot !== botRef || this.isPaused) return;
       this.isBotOnline = false;
       this.isReady = false;
       this.hasSocketAttached = false;
@@ -1453,7 +1567,11 @@ class PersistentBot extends EventEmitter {
   scheduleReconnect(delay = 10000, forceDelay = false) {
     this.clearAllTimers();
     this.isReady = false;
-    if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
+    if (this.isPaused) return;
     
     if (!forceDelay) {
       if (this.isMaintenanceKick) {

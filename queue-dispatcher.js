@@ -7,7 +7,7 @@
 const http = require('http');
 const https = require('https');
 const { URL } = require('url');
-const { getWorkerModel, isMongoAvailable } = require('./helpers/mongoHelper');
+const { getWorkerModel, isMongoAvailable, getSystemConfig, setSystemConfig } = require('./helpers/mongoHelper');
 const proxyManager = require('./helpers/proxyManager');
 const { getProxySignature } = require('./helpers/proxyHelper');
 
@@ -43,6 +43,9 @@ class QueueDispatcher {
     // Theo dõi trạng thái Proxy báo cáo về từ các Remote Worker (/health)
     this.remoteWorkerReportedProxy = new Map(); // workerId -> proxyInfo
 
+    // Danh sách khóa Worker Local / Satellite đang tạm tắt kết nối Minecraft Bot (lưu đồng bộ MongoDB)
+    this.disabledWorkerKeys = new Set();
+
     // Khởi chạy vòng lặp kiểm tra sức khỏe Worker định kỳ
     this.healthMonitorTimer = null;
     this.isLeaderCheck = null;
@@ -61,6 +64,66 @@ class QueueDispatcher {
 
   setLocalBot(bot) {
     this.localBot = bot;
+    if (this.localBot && this.disabledWorkerKeys.has('local')) {
+      this.localBot.setBotEnabled(false, 'Khôi phục trạng thái Tạm tắt từ Master');
+    }
+  }
+
+  async loadDisabledWorkerKeys() {
+    if (!isMongoAvailable()) return;
+    try {
+      const saved = await getSystemConfig('disabled_worker_keys', []);
+      if (Array.isArray(saved)) {
+        this.disabledWorkerKeys = new Set(saved.map(k => String(k || '').trim()).filter(Boolean));
+      }
+      if (this.localBot) {
+        const localEnabled = !this.disabledWorkerKeys.has('local');
+        if (!localEnabled) {
+          this.localBot.setBotEnabled(false, 'Khôi phục trạng thái Tạm tắt từ MongoDB');
+        }
+      }
+      for (const [workerId, sat] of this.satelliteWorkers.entries()) {
+        const satKey = `sat_${workerId}`;
+        if (this.disabledWorkerKeys.has(satKey)) {
+          sat.isActive = false;
+        }
+      }
+    } catch (err) {
+      console.warn('[QueueDispatcher] Không thể đọc disabled_worker_keys từ MongoDB:', err.message);
+    }
+  }
+
+  async saveDisabledWorkerKeys() {
+    if (!isMongoAvailable()) return;
+    try {
+      await setSystemConfig(
+        'disabled_worker_keys',
+        Array.from(this.disabledWorkerKeys),
+        'Danh sách Local / Satellite Worker đang tạm tắt kết nối Minecraft Bot'
+      );
+    } catch (err) {
+      console.warn('[QueueDispatcher] Không thể lưu disabled_worker_keys xuống MongoDB:', err.message);
+    }
+  }
+
+  isWorkerEnabled(workerKey, workerDoc = null) {
+    const key = String(workerKey || '').trim();
+    if (!key) return true;
+    if (key === 'local') {
+      return !this.disabledWorkerKeys.has('local') && !(this.localBot && this.localBot.isPaused);
+    }
+    if (key.startsWith('sat_')) {
+      const cleanId = key.replace(/^sat_/, '');
+      const sat = this.satelliteWorkers.get(cleanId);
+      if (this.disabledWorkerKeys.has(key)) return false;
+      if (sat && sat.isActive === false) return false;
+      return true;
+    }
+    if (workerDoc) {
+      return workerDoc.isActive !== false;
+    }
+    const found = this.cachedWorkers.find(w => String(w._id) === key);
+    return found ? found.isActive !== false : true;
   }
 
   /**
@@ -116,6 +179,7 @@ class QueueDispatcher {
       console.warn('[QueueDispatcher] Lỗi khi nạp Worker từ MongoDB:', e.message);
     } finally {
       this.isInitialized = true;
+      await this.loadDisabledWorkerKeys().catch(() => {});
       await proxyManager.init().catch(err => console.warn('[QueueDispatcher] Lỗi khởi tạo ProxyManager:', err.message));
       if (this.isActiveCoordinator()) {
         this.syncAllWorkersProxy('Khởi động hệ thống').catch(() => {});
@@ -150,13 +214,12 @@ class QueueDispatcher {
   }
 
   /**
-   * Cập nhật trạng thái và độ trễ của tất cả Worker
+   * Cập nhật trạng thái và độ trễ của tất cả Worker (kể cả Worker đang tạm tắt Bot để giữ tiến trình sống & đồng bộ trạng thái)
    */
   async refreshAllWorkersHealth() {
     if (!this.isActiveCoordinator()) return;
     const workers = await this.getAllWorkers();
     for (const w of workers) {
-      if (!w.isActive) continue;
       await this.pingWorker(w._id).catch(() => {});
     }
   }
@@ -250,31 +313,265 @@ class QueueDispatcher {
   }
 
   /**
-   * Bật/Tắt hoạt động của Worker
+   * Đẩy lệnh Bật / Tắt kết nối Minecraft Bot tới Remote Worker qua POST /api/bot-power
    */
-  async toggleWorkerActive(id) {
-    if (String(id).startsWith('sat_') || this.satelliteWorkers.has(String(id))) {
-      const satKey = String(id).replace(/^sat_/, '');
-      const sat = this.satelliteWorkers.get(satKey) || this.satelliteWorkers.get(String(id));
-      if (!sat) throw new Error('Không tìm thấy Satellite Worker.');
-      sat.isActive = sat.isActive === false ? true : false;
-      return sat;
+  pushBotPowerToRemoteWorker(worker, enabled, reason = '') {
+    return new Promise((resolve, reject) => {
+      try {
+        const url = new URL('/api/bot-power', worker.url);
+        const transport = url.protocol === 'https:' ? https : http;
+        const postData = JSON.stringify({
+          enabled: Boolean(enabled),
+          reason: reason || (enabled ? 'Master bật lại kết nối Bot' : 'Master tạm tắt kết nối Bot')
+        });
+
+        const options = {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(postData),
+            'x-worker-secret': worker.secret || this.workerSecret
+          },
+          timeout: 7000
+        };
+
+        const req = transport.request(url.href, options, (res) => {
+          let rawData = '';
+          res.on('data', chunk => rawData += chunk);
+          res.on('end', () => {
+            try {
+              const parsed = JSON.parse(rawData || '{}');
+              if (res.statusCode === 200 && parsed.success) {
+                resolve(parsed);
+              } else {
+                reject(new Error(parsed.error || `HTTP ${res.statusCode}`));
+              }
+            } catch (e) {
+              reject(new Error(`Lỗi parse phản hồi /api/bot-power: ${e.message}`));
+            }
+          });
+        });
+
+        req.on('error', (err) => reject(new Error(`Lỗi kết nối tới Worker ${worker.url}: ${err.message}`)));
+        req.on('timeout', () => {
+          req.destroy();
+          reject(new Error(`Timeout gửi lệnh Bật/Tắt tới ${worker.url}`));
+        });
+
+        req.write(postData);
+        req.end();
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  /**
+   * Đặt trạng thái Bật / Tắt kết nối Minecraft Bot cho 1 Worker cụ thể (Local / Satellite / Remote)
+   * Tiến trình Worker vẫn tiếp tục chạy bình thường.
+   */
+  async setWorkerActive(id, enabled, reason = '') {
+    const targetEnabled = Boolean(enabled);
+    const actionReason = reason || (targetEnabled
+      ? 'Master bật lại kết nối Bot vào server'
+      : 'Master tạm tắt kết nối Bot khỏi server');
+
+    // 1. Local Worker
+    if (String(id) === 'local') {
+      if (!this.localBot) {
+        throw new Error('Hệ thống hiện không chạy Local Worker.');
+      }
+      if (targetEnabled) {
+        this.disabledWorkerKeys.delete('local');
+      } else {
+        this.disabledWorkerKeys.add('local');
+      }
+      await this.saveDisabledWorkerKeys();
+
+      const res = this.localBot.setBotEnabled(targetEnabled, actionReason);
+      if (targetEnabled && this.queue.length > 0) {
+        setImmediate(() => this.processQueue());
+      }
+      return {
+        id: 'local',
+        workerKey: 'local',
+        name: 'Local Worker',
+        type: 'local',
+        isActive: targetEnabled,
+        paused: Boolean(res.paused),
+        username: res.username || this.localBot.credentials?.username || 'N/A',
+        pushed: true
+      };
     }
 
-    if (isMongoAvailable()) {
-      const Worker = getWorkerModel();
-      const worker = await Worker.findById(id);
-      if (!worker) throw new Error('Không tìm thấy Worker.');
-      worker.isActive = !worker.isActive;
-      await worker.save();
-      await this.getAllWorkers();
-      return worker;
-    } else {
-      const worker = this.cachedWorkers.find(w => String(w._id) === String(id));
-      if (!worker) throw new Error('Không tìm thấy Worker.');
-      worker.isActive = !worker.isActive;
-      return worker;
+    // 2. Satellite Worker (Wispbyte / Bot-Hosting)
+    if (String(id).startsWith('sat_') || this.satelliteWorkers.has(String(id))) {
+      const cleanId = String(id).replace(/^sat_/, '');
+      const satKey = `sat_${cleanId}`;
+      const sat = this.satelliteWorkers.get(cleanId) || this.satelliteWorkers.get(String(id));
+      if (!sat) throw new Error('Không tìm thấy Satellite Worker.');
+
+      sat.isActive = targetEnabled;
+      sat.paused = !targetEnabled;
+      if (!targetEnabled) {
+        sat.online = false;
+        sat.ready = false;
+        sat.busy = false;
+        this.disabledWorkerKeys.add(satKey);
+      } else {
+        this.disabledWorkerKeys.delete(satKey);
+      }
+      await this.saveDisabledWorkerKeys();
+
+      const waiter = this.satellitePollWaiters.get(sat.workerId);
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        this.satellitePollWaiters.delete(sat.workerId);
+        delete sat.pendingPowerCommand;
+        waiter.resolve({
+          success: true,
+          command: 'set_bot_power',
+          enabled: targetEnabled,
+          botEnabled: targetEnabled,
+          reason: actionReason
+        });
+      } else {
+        sat.pendingPowerCommand = {
+          command: 'set_bot_power',
+          enabled: targetEnabled,
+          botEnabled: targetEnabled,
+          reason: actionReason
+        };
+      }
+
+      return {
+        id: satKey,
+        workerKey: satKey,
+        name: sat.name || `Wispbyte-${sat.workerId}`,
+        type: 'satellite',
+        isActive: targetEnabled,
+        paused: !targetEnabled,
+        username: sat.username || 'N/A',
+        pushed: true,
+        pushedImmediate: Boolean(waiter)
+      };
     }
+
+    // 3. Remote Worker (Render / HTTP)
+    const workers = await this.getAllWorkers();
+    const worker = workers.find(w => String(w._id) === String(id));
+    if (!worker) throw new Error('Không tìm thấy Worker.');
+
+    const nextStatus = targetEnabled ? (worker.status === 'paused' ? 'busy' : worker.status) : 'paused';
+    await this.updateWorker(worker._id, {
+      isActive: targetEnabled,
+      status: nextStatus
+    });
+
+    let pushed = false;
+    let pushError = '';
+    try {
+      const powerRes = await this.pushBotPowerToRemoteWorker(worker, targetEnabled, actionReason);
+      pushed = true;
+      await this.updateWorker(worker._id, {
+        isActive: targetEnabled,
+        processOnline: true,
+        status: targetEnabled ? 'busy' : 'paused',
+        botUsername: powerRes.username || worker.botUsername || '',
+        lastHeartbeat: new Date(),
+        lastError: ''
+      });
+    } catch (err) {
+      pushError = err.message;
+      console.warn(`[QueueDispatcher] ⚠️ Đã lưu trạng thái ${targetEnabled ? 'BẬT' : 'TẮT'} cho Worker [${worker.name || worker.url}], sẽ đồng bộ ngay khi Worker phản hồi (${err.message}).`);
+    }
+
+    if (targetEnabled && this.queue.length > 0) {
+      setImmediate(() => this.processQueue());
+    }
+
+    return {
+      id: String(worker._id),
+      workerKey: String(worker._id),
+      name: worker.name || worker.url,
+      type: 'remote',
+      isActive: targetEnabled,
+      paused: !targetEnabled,
+      username: worker.botUsername || 'N/A',
+      pushed,
+      pushError
+    };
+  }
+
+  /**
+   * Đảo trạng thái Bật / Tắt kết nối Minecraft Bot của 1 Worker
+   */
+  async toggleWorkerActive(id) {
+    if (String(id) === 'local') {
+      const currentlyActive = this.isWorkerEnabled('local');
+      return await this.setWorkerActive('local', !currentlyActive);
+    }
+
+    if (String(id).startsWith('sat_') || this.satelliteWorkers.has(String(id))) {
+      const cleanId = String(id).replace(/^sat_/, '');
+      const satKey = `sat_${cleanId}`;
+      const sat = this.satelliteWorkers.get(cleanId) || this.satelliteWorkers.get(String(id));
+      if (!sat) throw new Error('Không tìm thấy Satellite Worker.');
+      const currentlyActive = sat.isActive !== false && !this.disabledWorkerKeys.has(satKey);
+      return await this.setWorkerActive(satKey, !currentlyActive);
+    }
+
+    const workers = await this.getAllWorkers();
+    const worker = workers.find(w => String(w._id) === String(id));
+    if (!worker) throw new Error('Không tìm thấy Worker.');
+    const currentlyActive = worker.isActive !== false;
+    return await this.setWorkerActive(String(worker._id), !currentlyActive);
+  }
+
+  /**
+   * Bật hoặc Tắt kết nối Minecraft Bot cho TẤT CẢ các Worker cùng lúc
+   */
+  async setAllWorkersActive(enabled, reason = '') {
+    const targetEnabled = Boolean(enabled);
+    const targets = [];
+
+    if (this.localBot) {
+      targets.push({ id: 'local', name: 'Local Worker', type: 'local' });
+    }
+
+    const workers = await this.getAllWorkers();
+    for (const w of workers) {
+      targets.push({ id: String(w._id), name: w.name || w.url, type: 'remote' });
+    }
+
+    for (const [workerId, sat] of this.satelliteWorkers.entries()) {
+      targets.push({ id: `sat_${workerId}`, name: sat.name || `Wispbyte-${workerId}`, type: 'satellite' });
+    }
+
+    const results = await Promise.all(
+      targets.map(async (t) => {
+        try {
+          const res = await this.setWorkerActive(t.id, targetEnabled, reason);
+          return { ...res, success: true };
+        } catch (err) {
+          return {
+            id: t.id,
+            name: t.name,
+            type: t.type,
+            isActive: targetEnabled,
+            success: false,
+            error: err.message
+          };
+        }
+      })
+    );
+
+    return {
+      enabled: targetEnabled,
+      total: results.length,
+      successCount: results.filter(r => r.success).length,
+      results
+    };
   }
 
   /**
@@ -286,6 +583,8 @@ class QueueDispatcher {
       const sat = this.satelliteWorkers.get(satKey) || this.satelliteWorkers.get(String(id));
       if (!sat) throw new Error('Không tìm thấy Satellite Worker để xóa.');
       this.satelliteWorkers.delete(sat.workerId);
+      this.disabledWorkerKeys.delete(`sat_${sat.workerId}`);
+      await this.saveDisabledWorkerKeys();
       proxyManager.removeWorkerAssignment(`sat_${sat.workerId}`);
       return sat;
     }
@@ -312,18 +611,36 @@ class QueueDispatcher {
    * Ping và kiểm tra sức khỏe của một Worker cụ thể
    */
   async pingWorker(id) {
+    if (String(id) === 'local' && this.localBot) {
+      const isPaused = Boolean(this.localBot.isPaused) || this.disabledWorkerKeys.has('local');
+      return {
+        success: true,
+        processOnline: true,
+        paused: isPaused,
+        status: isPaused ? 'paused' : (this.localBot.isBotOnline && this.localBot.isReady ? 'online' : 'busy'),
+        latency: 0,
+        botUsername: this.localBot.credentials?.username || ''
+      };
+    }
+
     if (String(id).startsWith('sat_') || this.satelliteWorkers.has(String(id))) {
       const satKey = String(id).replace(/^sat_/, '');
       const sat = this.satelliteWorkers.get(satKey) || this.satelliteWorkers.get(String(id));
       if (!sat) throw new Error('Không tìm thấy Satellite Worker.');
       const ageMs = Date.now() - (sat.lastHeartbeat ? new Date(sat.lastHeartbeat).getTime() : 0);
-      const isAlive = ageMs < 45000 && sat.online;
+      const isProcessAlive = ageMs < 45000;
+      const isPaused = sat.isActive === false || Boolean(sat.paused) || this.disabledWorkerKeys.has(`sat_${sat.workerId}`);
       return {
-        success: isAlive,
-        status: !isAlive ? 'offline' : (sat.busy ? 'busy' : (sat.ready ? 'online' : 'busy')),
-        latency: isAlive ? (sat.latency || 15) : -1,
+        success: isProcessAlive,
+        processOnline: isProcessAlive,
+        paused: isPaused,
+        status: !isProcessAlive
+          ? 'offline'
+          : (isPaused ? 'paused' : (sat.busy ? 'busy' : (sat.online && sat.ready ? 'online' : 'busy'))),
+        latency: isProcessAlive ? (sat.latency || 15) : -1,
         botUsername: sat.username || '',
-        lastHeartbeat: sat.lastHeartbeat
+        lastHeartbeat: sat.lastHeartbeat,
+        lastError: !isProcessAlive ? 'Mất kết nối vệ tinh (>45s)' : ''
       };
     }
 
@@ -337,11 +654,18 @@ class QueueDispatcher {
       const latency = Date.now() - startTime;
 
       let status = 'offline';
+      let processOnline = false;
       let botUsername = '';
       let lastError = '';
+      const expectedEnabled = worker.isActive !== false;
 
       if (health && health.status === 'OK') {
-        if (health.busy) {
+        processOnline = true;
+        const reportedPaused = Boolean(health.paused);
+
+        if (!expectedEnabled || reportedPaused) {
+          status = 'paused';
+        } else if (health.busy) {
           status = 'busy';
         } else if (health.online && health.ready) {
           status = 'online';
@@ -350,10 +674,19 @@ class QueueDispatcher {
         }
         botUsername = health.username || '';
 
-        // Lưu thông tin proxy mà Remote Worker báo cáo về và tự đồng bộ nếu bị lệch cấu hình từ Master (chỉ Active Leader)
         const workerKey = String(worker._id);
         this.remoteWorkerReportedProxy.set(workerKey, health.proxy || null);
         if (this.isActiveCoordinator()) {
+          // Tự đồng bộ trạng thái Bật / Tắt nếu Remote Worker lệch với Master (ví dụ Worker vừa khởi động lại)
+          if (reportedPaused !== !expectedEnabled) {
+            this.pushBotPowerToRemoteWorker(
+              worker,
+              expectedEnabled,
+              'Tự đồng bộ trạng thái Bật/Tắt từ Master qua HealthCheck'
+            ).catch(() => {});
+          }
+
+          // Tự đồng bộ Proxy nếu lệch với cấu hình phân phối của Master
           const expectedCfg = proxyManager.getProxyForWorker(workerKey, { name: worker.name || worker.url, type: 'remote' });
           if (expectedCfg.managed && this.isReportedProxyOutOfSync(health.proxy, expectedCfg.proxy)) {
             this.pushProxyToRemoteWorker(worker, expectedCfg, 'Tự đồng bộ Proxy qua HealthCheck').catch(() => {});
@@ -364,24 +697,26 @@ class QueueDispatcher {
       }
 
       const updates = {
+        processOnline,
         status,
-        latency: status !== 'offline' ? latency : -1,
+        latency: processOnline ? latency : -1,
         botUsername,
         lastHeartbeat: new Date(),
         lastError
       };
 
       await this.updateWorker(id, updates);
-      return { success: true, ...updates };
+      return { success: processOnline, paused: !expectedEnabled, ...updates };
     } catch (err) {
       const updates = {
-        status: 'offline',
+        processOnline: false,
+        status: worker.isActive === false ? 'paused' : 'offline',
         latency: -1,
         lastHeartbeat: new Date(),
         lastError: err.message
       };
       await this.updateWorker(id, updates);
-      return { success: false, ...updates };
+      return { success: false, paused: worker.isActive === false, ...updates };
     }
   }
 
@@ -529,7 +864,7 @@ class QueueDispatcher {
     const available = [];
 
     // 1. Kiểm tra Local Worker
-    if (this.localBot && !this.busyWorkers.has('local')) {
+    if (this.localBot && !this.localBot.isPaused && !this.disabledWorkerKeys.has('local') && !this.busyWorkers.has('local')) {
       if (this.localBot.isBotOnline && this.localBot.isReady && !this.localBot.targetPlayer) {
         available.push({ type: 'local', name: 'Local-Worker', url: 'local' });
       }
@@ -539,11 +874,11 @@ class QueueDispatcher {
     const workers = await this.getAllWorkers();
     const activeWorkers = workers.filter(w => w.isActive !== false);
 
-    // Ưu tiên Worker không nằm trong busyWorkers và không bị đánh dấu 'offline' / 'busy'
+    // Ưu tiên Worker không nằm trong busyWorkers và không bị đánh dấu 'offline' / 'busy' / 'paused'
     for (const w of activeWorkers) {
       if (this.busyWorkers.has(w.url)) continue;
 
-      if (w.status !== 'offline' && w.status !== 'busy') {
+      if (w.status !== 'offline' && w.status !== 'busy' && w.status !== 'paused') {
         available.push({ 
           type: 'remote', 
           id: w._id,
@@ -558,13 +893,14 @@ class QueueDispatcher {
     const now = Date.now();
     for (const [workerId, sat] of this.satelliteWorkers.entries()) {
       const satUrl = sat.url || `satellite://${workerId}`;
-      if (sat.isActive === false) continue;
+      const satKey = `sat_${workerId}`;
+      if (sat.isActive === false || sat.paused || this.disabledWorkerKeys.has(satKey)) continue;
       if (this.busyWorkers.has(satUrl)) continue;
       const lastSeenMs = sat.lastHeartbeat ? now - new Date(sat.lastHeartbeat).getTime() : Infinity;
       if (lastSeenMs < 45000 && sat.online && sat.ready && !sat.busy) {
         available.push({
           type: 'satellite',
-          id: `sat_${workerId}`,
+          id: satKey,
           workerId,
           name: sat.name || `Wispbyte-${workerId}`,
           url: satUrl
@@ -713,11 +1049,11 @@ class QueueDispatcher {
     }
 
     if (activeWorkers.length === 0) {
-      if (this.localBot) {
+      if (this.localBot && !this.localBot.isPaused && !this.disabledWorkerKeys.has('local')) {
         activeWorkers.push({ type: 'local', name: 'Local-Worker', url: 'local' });
       } else {
         const workers = await this.getAllWorkers();
-        const firstActive = workers.find(w => w.isActive);
+        const firstActive = workers.find(w => w.isActive !== false);
         if (firstActive) {
           activeWorkers.push({ 
             type: 'remote', 
@@ -726,7 +1062,7 @@ class QueueDispatcher {
             secret: firstActive.secret || this.workerSecret 
           });
         } else {
-          throw new Error('Không tìm thấy bất kỳ Worker nào đang online hoặc sẵn sàng để kiểm tra.');
+          throw new Error('Không tìm thấy bất kỳ Worker nào đang bật và sẵn sàng nhận lệnh (các Worker có thể đang tạm tắt Bot).');
         }
       }
     }
@@ -800,6 +1136,10 @@ class QueueDispatcher {
 
     // 1. Quét Local Worker (nếu có)
     if (this.localBot) {
+      const isLocalActive = !this.localBot.isPaused && !this.disabledWorkerKeys.has('local');
+      const isLocalOnline = isLocalActive && Boolean(this.localBot.isBotOnline);
+      const isLocalReady = isLocalActive && Boolean(this.localBot.isReady);
+      const isLocalBusy = isLocalActive && (!this.localBot.isReady || !!this.localBot.targetPlayer || this.busyWorkers.has('local'));
       const localAssign = proxyManager.getWorkerAssignmentInfo('local', { name: 'Local Worker', type: 'local' });
       list.push({
         id: 'local',
@@ -808,10 +1148,13 @@ class QueueDispatcher {
         name: 'Local Worker',
         url: 'local',
         username: this.localBot.credentials?.username || 'N/A',
-        online: this.localBot.isBotOnline,
-        ready: this.localBot.isReady,
-        busy: !this.localBot.isReady || !!this.localBot.targetPlayer || this.busyWorkers.has('local'),
-        isActive: true,
+        online: isLocalOnline,
+        ready: isLocalReady,
+        busy: isLocalBusy,
+        paused: !isLocalActive,
+        processOnline: true,
+        status: !isLocalActive ? 'paused' : (isLocalBusy ? 'busy' : (isLocalOnline ? 'online' : 'offline')),
+        isActive: isLocalActive,
         latency: 0,
         targetPlayer: this.localBot.targetPlayer || null,
         proxy: this.localBot.getProxyInfo ? this.localBot.getProxyInfo() : null,
@@ -823,6 +1166,12 @@ class QueueDispatcher {
     const workers = await this.getAllWorkers();
     for (const w of workers) {
       const wKey = String(w._id);
+      const isRemoteActive = w.isActive !== false;
+      const isProcessOnline = w.processOnline !== undefined
+        ? Boolean(w.processOnline)
+        : (w.status !== 'offline' && w.status !== 'unknown');
+      const isRemoteOnline = isRemoteActive && w.status === 'online';
+      const isRemoteBusy = isRemoteActive && (w.status === 'busy' || this.busyWorkers.has(w.url));
       const remoteAssign = proxyManager.getWorkerAssignmentInfo(wKey, { name: w.name || w.url, type: 'remote' });
       list.push({
         id: wKey,
@@ -831,11 +1180,13 @@ class QueueDispatcher {
         name: w.name || w.url,
         url: w.url,
         username: w.botUsername || 'N/A',
-        online: w.status === 'online',
-        ready: w.status === 'online',
-        busy: w.status === 'busy' || this.busyWorkers.has(w.url),
-        status: w.status || 'unknown',
-        isActive: w.isActive !== false,
+        online: isRemoteOnline,
+        ready: isRemoteOnline,
+        busy: isRemoteBusy,
+        paused: !isRemoteActive || w.status === 'paused',
+        processOnline: isProcessOnline,
+        status: !isRemoteActive ? 'paused' : (w.status || 'unknown'),
+        isActive: isRemoteActive,
         latency: w.latency >= 0 ? w.latency : -1,
         lastHeartbeat: w.lastHeartbeat,
         lastError: w.lastError || '',
@@ -851,13 +1202,17 @@ class QueueDispatcher {
       const satKey = `sat_${workerId}`;
       const lastSeenMs = sat.lastHeartbeat ? now - new Date(sat.lastHeartbeat).getTime() : Infinity;
       const isHeartbeatFresh = lastSeenMs < 45000;
-      const isAlive = isHeartbeatFresh && sat.online;
-      const isBusy = !sat.ready || sat.busy || this.busyWorkers.has(satUrl);
+      const isSatActive = sat.isActive !== false && !this.disabledWorkerKeys.has(satKey);
+      const isSatPaused = !isSatActive || Boolean(sat.paused);
+      const isAlive = isHeartbeatFresh && !isSatPaused && sat.online;
+      const isBusy = isHeartbeatFresh && !isSatPaused && (!sat.ready || sat.busy || this.busyWorkers.has(satUrl));
       const satAssign = proxyManager.getWorkerAssignmentInfo(satKey, { name: sat.name || `Wispbyte-${workerId}`, type: 'satellite' });
 
       let lastErrorStr = '';
       if (!isHeartbeatFresh) {
         lastErrorStr = 'Mất kết nối vệ tinh (>45s)';
+      } else if (isSatPaused) {
+        lastErrorStr = 'Đã tắt Bot trên server (Worker vẫn chạy)';
       } else if (!sat.online) {
         lastErrorStr = 'Đang kết nối vào server Minecraft...';
       }
@@ -873,8 +1228,10 @@ class QueueDispatcher {
         online: isAlive,
         ready: isAlive && sat.ready,
         busy: isAlive && isBusy,
-        status: !isHeartbeatFresh ? 'offline' : (!sat.online ? 'busy' : (isBusy ? 'busy' : 'online')),
-        isActive: sat.isActive !== false,
+        paused: isSatPaused,
+        processOnline: isHeartbeatFresh,
+        status: !isHeartbeatFresh ? 'offline' : (isSatPaused ? 'paused' : (!sat.online ? 'busy' : (isBusy ? 'busy' : 'online'))),
+        isActive: isSatActive,
         latency: isHeartbeatFresh ? (sat.latency || 15) : -1,
         targetPlayer: sat.targetPlayer || null,
         lastHeartbeat: sat.lastHeartbeat,
@@ -900,6 +1257,10 @@ class QueueDispatcher {
     const existing = this.satelliteWorkers.get(workerId) || {};
     const satUrl = `satellite://${workerId}`;
     const satKey = `sat_${workerId}`;
+    const defaultActive = !this.disabledWorkerKeys.has(satKey);
+    const isActive = existing.isActive !== undefined ? existing.isActive : defaultActive;
+    const reportedPaused = Boolean(payload.paused);
+
     const updatedSat = {
       ...existing,
       workerId,
@@ -909,9 +1270,10 @@ class QueueDispatcher {
       online: Boolean(payload.online),
       ready: Boolean(payload.ready),
       busy: Boolean(payload.busy),
+      paused: reportedPaused,
       targetPlayer: payload.targetPlayer || null,
       proxy: payload.proxy !== undefined ? payload.proxy : (existing.proxy || null),
-      isActive: existing.isActive !== undefined ? existing.isActive : true,
+      isActive,
       lastHeartbeat: new Date(),
       latency: payload.latency || 15
     };
@@ -923,6 +1285,29 @@ class QueueDispatcher {
       type: 'satellite'
     });
 
+    // 0. Nếu có lệnh Bật / Tắt Bot đang chờ đẩy xuống hoặc trạng thái Bot lệch với Master
+    if (updatedSat.pendingPowerCommand) {
+      const pendingPower = updatedSat.pendingPowerCommand;
+      delete updatedSat.pendingPowerCommand;
+      return Promise.resolve({
+        success: true,
+        ...pendingPower,
+        botEnabled: isActive,
+        proxyConfig
+      });
+    }
+
+    if (this.isActiveCoordinator() && reportedPaused !== !isActive) {
+      return Promise.resolve({
+        success: true,
+        command: 'set_bot_power',
+        enabled: isActive,
+        botEnabled: isActive,
+        reason: isActive ? 'Đồng bộ trạng thái BẬT từ Master' : 'Đồng bộ trạng thái TẠM TẮT từ Master',
+        proxyConfig
+      });
+    }
+
     // 1. Nếu có lệnh cập nhật Proxy đang chờ đẩy xuống ngay
     if (updatedSat.pendingProxyConfig) {
       const pendingProxy = updatedSat.pendingProxyConfig;
@@ -930,6 +1315,7 @@ class QueueDispatcher {
       return Promise.resolve({
         success: true,
         command: 'update_proxy',
+        botEnabled: isActive,
         proxyConfig: pendingProxy
       });
     }
@@ -939,6 +1325,7 @@ class QueueDispatcher {
       return Promise.resolve({
         success: true,
         command: 'update_proxy',
+        botEnabled: isActive,
         proxyConfig: { ...proxyConfig, reason: 'Đồng bộ phân phối Proxy từ Master' }
       });
     }
@@ -953,7 +1340,28 @@ class QueueDispatcher {
       return Promise.resolve({
         success: true,
         ...cmdPayload,
+        botEnabled: isActive,
         proxyConfig
+      });
+    }
+
+    // Nếu Satellite Worker đang ở chế độ TẠM TẮT Bot: không giao việc, giữ Long-Poll nhẹ để bật lại tức thì (0ms)
+    if (!isActive) {
+      if (!reportedPaused || waitMs <= 0) {
+        return Promise.resolve({ success: true, task: null, botEnabled: false, proxyConfig });
+      }
+      const prevPausedWaiter = this.satellitePollWaiters.get(workerId);
+      if (prevPausedWaiter) {
+        clearTimeout(prevPausedWaiter.timer);
+        prevPausedWaiter.resolve({ success: true, task: null, botEnabled: false, proxyConfig });
+        this.satellitePollWaiters.delete(workerId);
+      }
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          this.satellitePollWaiters.delete(workerId);
+          resolve({ success: true, task: null, botEnabled: false, proxyConfig });
+        }, waitMs);
+        this.satellitePollWaiters.set(workerId, { resolve, timer });
       });
     }
 
@@ -963,6 +1371,7 @@ class QueueDispatcher {
         task.delivered = true;
         return Promise.resolve({
           success: true,
+          botEnabled: true,
           proxyConfig,
           task: {
             taskId,
@@ -981,21 +1390,21 @@ class QueueDispatcher {
 
     // Nếu vệ tinh đang bận hoặc chưa sẵn sàng -> trả về ngay không giữ Long-Poll
     if (!updatedSat.online || !updatedSat.ready || updatedSat.busy || waitMs <= 0) {
-      return Promise.resolve({ success: true, task: null, proxyConfig });
+      return Promise.resolve({ success: true, task: null, botEnabled: true, proxyConfig });
     }
 
     // 3. Long-Polling: Giữ kết nối chờ lệnh mới để đạt tốc độ phản hồi 0ms
     const prevWaiter = this.satellitePollWaiters.get(workerId);
     if (prevWaiter) {
       clearTimeout(prevWaiter.timer);
-      prevWaiter.resolve({ success: true, task: null, proxyConfig });
+      prevWaiter.resolve({ success: true, task: null, botEnabled: true, proxyConfig });
       this.satellitePollWaiters.delete(workerId);
     }
 
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.satellitePollWaiters.delete(workerId);
-        resolve({ success: true, task: null, proxyConfig });
+        resolve({ success: true, task: null, botEnabled: true, proxyConfig });
       }, waitMs);
 
       this.satellitePollWaiters.set(workerId, { resolve, timer });
@@ -1200,19 +1609,20 @@ class QueueDispatcher {
     return res;
   }
 
-  // Gửi lệnh restart tới toàn bộ Workers (Local + Remote Render + Satellite Wispbyte)
+  // Gửi lệnh restart tới toàn bộ Workers đang BẬT (Local + Remote Render + Satellite Wispbyte)
   async restartAllWorkers(options = {}) {
     const changeName = Boolean(options && options.changeName);
     const results = [];
     const workers = await this.getAllWorkers();
 
-    if (this.localBot) {
+    if (this.localBot && (changeName || this.isWorkerEnabled('local'))) {
       try {
         const res = await this.restartWorkerById('local', { changeName });
         results.push({
           type: 'local',
           name: 'Local Worker',
           success: true,
+          paused: Boolean(res.paused),
           changeName: Boolean(res.changeName),
           previousUsername: res.previousUsername || res.username,
           username: res.username
@@ -1223,6 +1633,7 @@ class QueueDispatcher {
     }
 
     for (const w of workers) {
+      if (w.isActive === false && !changeName) continue;
       try {
         const res = await this.restartRemoteWorker(w.url, w.secret, { changeName });
         if (res && res.username) {
@@ -1232,6 +1643,7 @@ class QueueDispatcher {
           type: 'remote',
           name: w.name || w.url,
           success: true,
+          paused: w.isActive === false,
           changeName: Boolean(res.changeName),
           previousUsername: res.previousUsername || w.botUsername || 'N/A',
           username: res.username || 'RemoteBot'
@@ -1242,12 +1654,15 @@ class QueueDispatcher {
     }
 
     for (const [workerId, sat] of this.satelliteWorkers.entries()) {
+      const satEnabled = sat.isActive !== false && !this.disabledWorkerKeys.has(`sat_${workerId}`);
+      if (!satEnabled && !changeName) continue;
       try {
         const res = this.restartSatelliteWorker(workerId, { changeName });
         results.push({
           type: 'satellite',
           name: sat.name || `Wispbyte-${workerId}`,
           success: true,
+          paused: !satEnabled,
           changeName: Boolean(res.changeName),
           previousUsername: res.previousUsername,
           username: res.username

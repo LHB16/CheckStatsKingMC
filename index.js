@@ -478,10 +478,16 @@ async function pullInitialProxyFromMaster({ reconnect = false, maxAttempts = 2 }
       });
       if (res.ok) {
         const data = await res.json().catch(() => ({}));
+        if (data && typeof data.botEnabled === 'boolean') {
+          localMcBot.setBotEnabled(
+            data.botEnabled,
+            data.botEnabled ? 'Đồng bộ trạng thái BẬT từ Master' : 'Đồng bộ trạng thái TẠM TẮT từ Master'
+          );
+        }
         if (data && data.proxyConfig) {
           applyMasterProxyConfig(data.proxyConfig, 'Đồng bộ Proxy ban đầu từ Master', { reconnect });
-          return true;
         }
+        return true;
       }
     } catch (err) {
       if (attempt >= maxAttempts) {
@@ -647,9 +653,9 @@ if (BOT_ROLE === 'worker' || BOT_ROLE === 'standalone') {
 
   if (BOT_ROLE === 'worker') {
     (async () => {
-      console.log('[Worker] 🌐 Đang đồng bộ cấu hình Proxy từ Master trước khi kết nối Minecraft...');
+      console.log('[Worker] 🌐 Đang đồng bộ cấu hình Proxy & trạng thái Bật/Tắt từ Master trước khi kết nối Minecraft...');
       await pullInitialProxyFromMaster({ reconnect: false, maxAttempts: 2 }).catch(() => {});
-      if (localMcBot && localMcBot.connectSeq === 0) {
+      if (localMcBot && localMcBot.connectSeq === 0 && !localMcBot.isPaused) {
         localMcBot.connect();
       }
     })();
@@ -702,9 +708,10 @@ async function startSatelliteClientLoop() {
       warnedMissingMasterUrl = false;
 
       const pollUrl = new URL('/api/satellite/poll', masterUrl).href;
-      const isOnline = Boolean(localMcBot.isBotOnline);
-      const isReady = Boolean(localMcBot.isReady);
-      const isBusy = Boolean(!localMcBot.isReady || localMcBot.targetPlayer || isRunningTask);
+      const isPaused = Boolean(localMcBot.isPaused);
+      const isOnline = Boolean(!isPaused && localMcBot.isBotOnline);
+      const isReady = Boolean(!isPaused && localMcBot.isReady);
+      const isBusy = Boolean(!isPaused && (!localMcBot.isReady || localMcBot.targetPlayer || isRunningTask));
 
       const res = await fetch(pollUrl, {
         method: 'POST',
@@ -719,6 +726,7 @@ async function startSatelliteClientLoop() {
           online: isOnline,
           ready: isReady,
           busy: isBusy,
+          paused: isPaused,
           targetPlayer: localMcBot.targetPlayer || null,
           proxy: localMcBot.getProxyInfo ? localMcBot.getProxyInfo() : null
         })
@@ -730,6 +738,29 @@ async function startSatelliteClientLoop() {
       }
 
       const data = await res.json().catch(() => ({}));
+
+      // 0a. Nếu Master gửi lệnh Bật / Tắt kết nối Minecraft Bot (tiến trình Satellite Worker vẫn giữ nguyên vòng lặp Poll)
+      if (data.command === 'set_bot_power') {
+        const targetEnabled = Boolean(data.enabled);
+        localMcBot.setBotEnabled(
+          targetEnabled,
+          data.reason || (targetEnabled ? 'Lệnh BẬT Bot từ Master' : 'Lệnh TẮT Bot từ Master')
+        );
+        await new Promise(r => setTimeout(r, 800));
+        continue;
+      }
+
+      if (typeof data.botEnabled === 'boolean') {
+        if (!data.botEnabled && !localMcBot.isPaused) {
+          localMcBot.setBotEnabled(false, 'Đồng bộ trạng thái TẠM TẮT từ Master');
+          await new Promise(r => setTimeout(r, 800));
+          continue;
+        } else if (data.botEnabled && localMcBot.isPaused) {
+          localMcBot.setBotEnabled(true, 'Đồng bộ trạng thái BẬT từ Master');
+          await new Promise(r => setTimeout(r, 800));
+          continue;
+        }
+      }
 
       // 0. Nếu Master gửi lệnh cập nhật Proxy hoặc đồng bộ ProxyConfig
       if (data.command === 'update_proxy' && data.proxyConfig) {
@@ -927,6 +958,22 @@ if (process.stdin && typeof process.stdin.on === 'function') {
       return;
     }
 
+    if (lower === '/stopbot' || lower === 'stopbot' || lower === '/tatbot' || lower === 'tatbot') {
+      if (localMcBot) {
+        const stopRes = localMcBot.stopBot('Console manual stopbot');
+        console.log(`[Console] ⏸️ Đã TẮT kết nối Minecraft Bot [${stopRes.username}] khỏi server (Worker vẫn đang chạy).`);
+      }
+      return;
+    }
+
+    if (lower === '/startbot' || lower === 'startbot' || lower === '/batbot' || lower === 'batbot') {
+      if (localMcBot) {
+        const startRes = localMcBot.startBot('Console manual startbot');
+        console.log(`[Console] ▶️ Đã BẬT lại kết nối Minecraft Bot [${startRes.username}] vào server.`);
+      }
+      return;
+    }
+
     if (lower === '/proxy' || lower === 'proxy') {
       if (localMcBot && localMcBot.getProxyInfo) {
         const info = localMcBot.getProxyInfo();
@@ -997,9 +1044,10 @@ const server = http.createServer(async (req, res) => {
   // Endpoint kiểm tra Health Check
   if (url.pathname === '/health' || (BOT_ROLE === 'worker' && url.pathname === '/')) {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    const isOnline = localMcBot ? localMcBot.isBotOnline : true;
-    const isReady = localMcBot ? localMcBot.isReady : true;
-    const isBusy = localMcBot ? (!localMcBot.isReady || !!localMcBot.targetPlayer) : false;
+    const isPaused = localMcBot ? Boolean(localMcBot.isPaused) : false;
+    const isOnline = localMcBot ? (!isPaused && localMcBot.isBotOnline) : true;
+    const isReady = localMcBot ? (!isPaused && localMcBot.isReady) : true;
+    const isBusy = localMcBot ? (!isPaused && (!localMcBot.isReady || !!localMcBot.targetPlayer)) : false;
 
     const healthStatus = {
       status: 'OK',
@@ -1007,6 +1055,7 @@ const server = http.createServer(async (req, res) => {
       online: isOnline,
       ready: isReady,
       busy: isBusy,
+      paused: isPaused,
       username: localMcBot ? localMcBot.credentials.username : 'NoLocalBot',
       proxy: localMcBot && localMcBot.getProxyInfo ? localMcBot.getProxyInfo() : null,
       isLeader: BOT_ROLE === 'master' ? masterElection.isLeader : (BOT_ROLE === 'standalone' ? true : undefined),
@@ -1014,6 +1063,46 @@ const server = http.createServer(async (req, res) => {
       timestamp: new Date().toISOString()
     };
     return res.end(JSON.stringify(healthStatus));
+  }
+
+  // Endpoint API Bật / Tắt kết nối Minecraft Bot cho Remote Worker (Master đẩy xuống)
+  if (url.pathname === '/api/bot-power' && req.method === 'POST') {
+    if (WORKER_SECRET) {
+      const authHeader = req.headers['x-worker-secret'];
+      if (authHeader !== WORKER_SECRET) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ success: false, error: 'Unauthorized: Sai WORKER_SECRET' }));
+      }
+    }
+
+    if (!localMcBot) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ success: false, error: 'Node này không chạy Local Worker' }));
+    }
+
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', () => {
+      try {
+        const payload = JSON.parse(body || '{}');
+        const enabled = Boolean(payload.enabled);
+        const powerRes = localMcBot.setBotEnabled(
+          enabled,
+          payload.reason || (enabled ? 'Lệnh BẬT Bot từ Master' : 'Lệnh TẮT Bot từ Master')
+        );
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({
+          success: true,
+          enabled: !powerRes.paused,
+          paused: Boolean(powerRes.paused),
+          username: powerRes.username || localMcBot.credentials?.username || ''
+        }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
+    return;
   }
 
   // Endpoint API cập nhật Proxy động cho Worker Node từ xa (Master đẩy xuống)
@@ -1067,6 +1156,7 @@ const server = http.createServer(async (req, res) => {
 
     if (BOT_ROLE === 'master' && !masterElection.isLeader) {
       await proxyManager.reloadFromDb().catch(() => {});
+      await queueDispatcher.loadDisabledWorkerKeys().catch(() => {});
     }
     const qUrl = url.searchParams.get('workerUrl') || '';
     const qId = url.searchParams.get('workerId') || '';
@@ -1074,13 +1164,14 @@ const server = http.createServer(async (req, res) => {
     const qType = url.searchParams.get('workerType') || '';
     const target = await queueDispatcher.resolveWorkerTarget(qId || qUrl);
     const workerKey = target ? target.workerKey : (qId || qUrl || 'remote_unknown');
+    const botEnabled = queueDispatcher.isWorkerEnabled(workerKey, target?.worker || null);
     const proxyConfig = proxyManager.getProxyForWorker(workerKey, {
       name: target?.name || qName || qUrl || workerKey,
       type: target?.type || qType || 'remote'
     });
 
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    return res.end(JSON.stringify({ success: true, workerKey, proxyConfig }));
+    return res.end(JSON.stringify({ success: true, workerKey, botEnabled, proxyConfig }));
   }
 
   // Endpoint API nhận báo cáo lỗi Proxy / IP Limit từ Worker để tự động xoay sang Proxy khác trong Pool
@@ -1365,6 +1456,11 @@ const server = http.createServer(async (req, res) => {
       try {
         const payload = JSON.parse(body);
         const { action, player, timeoutMs } = payload;
+
+        if (localMcBot && localMcBot.isPaused) {
+          res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ success: false, error: 'Worker đang ở chế độ TẠM TẮT Bot (ngắt kết nối khỏi server)' }));
+        }
 
         if (!localMcBot || !localMcBot.isBotOnline || !localMcBot.isReady) {
           res.writeHead(503, { 'Content-Type': 'application/json' });
@@ -1925,7 +2021,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
     // Danh sách lệnh hợp lệ
     const allowedCommands = ['stats', 'order', 'bal', 'ah', 'amethyst', 'online', 'ping', 'help', 'lb', 'donate', 'bounty', 'item', 'math', 'ai', 'chat'];
-    const adminCommands = ['help', 'status', 'workers', 'proxy', 'proxies', 'restart', 'mode', 'render', 'toggle', 'ai', 'tracker', 'track', 'theodoi', 'master', 'failover', 'wispbyte', 'bothost', 'bh'];
+    const adminCommands = ['help', 'status', 'worker', 'workers', 'proxy', 'proxies', 'restart', 'mode', 'render', 'toggle', 'ai', 'tracker', 'track', 'theodoi', 'master', 'failover', 'wispbyte', 'bothost', 'bh'];
 
     // 2. Kiểm tra xem có phải lệnh game/người dùng hay không
     // Hỗ trợ: ?stats trong server hoặc stats trong DM
@@ -2072,7 +2168,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
     try {
       if (command === 'help') {
-         await safeSend(message.channel, '**Danh sách lệnh Admin:**\n- `!master [status/switch]`: Xem hoặc chuyển đổi quyền giữa 2 Master (Active / Standby)\n- `!status` hoặc `!workers`: Xem danh sách và trạng thái toàn bộ Workers (Local, Remote Render & Satellite Wispbyte)\n- `!proxy [list/mode/add/shared/remove/test/rotate/rebalance/help]`: Quản lý Proxy dùng chung hoặc tự phân phối nhiều Proxy cho Workers\n- `!bothost [list/add/deploy/remind/delete]`: Quản lý Worker trên Bot-Hosting.net & tự động gửi link nhắc hạn 8h sáng\n- `!wispbyte [list/add/remove/check]`: Quản lý đa tài khoản Wispbyte & tự động truy cập Client Panel 24h/lần\n- `!restart [keep|rename] [stt|tên_worker|all]`: Khởi động lại Bot (mặc định `keep` giữ nguyên tên; dùng `rename` để random tên + mật khẩu mới cho 1 hoặc tất cả Worker)\n- `!mode` hoặc `!render`: Chuyển đổi chế độ hiển thị danh sách (Text / Image)\n- `!toggle off/on [lời nhắn]`: Bật/tắt việc nhận Slash Commands từ user khác.\n- `!ai off/on [lời nhắn]`: Bật/tắt tính năng trò chuyện AI với người dùng.\n- `!tracker off/on` (hoặc `!track off/on`): Tắt/bật toàn bộ tính năng theo dõi số dư (ẩn nút & dừng lịch)\n- `!tracker [trang]`: Xem danh sách và trạng thái theo dõi số dư định kỳ (phân trang)\n- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n- `!tracker check`: Kích hoạt vòng lặp check bal cho các người chơi ngay lập tức');
+         await safeSend(message.channel, '**Danh sách lệnh Admin:**\n- `!master [status/switch]`: Xem hoặc chuyển đổi quyền giữa 2 Master (Active / Standby)\n- `!status` hoặc `!workers`: Xem danh sách và trạng thái toàn bộ Workers (Local, Remote Render & Satellite Wispbyte)\n- `!worker <off|on> <stt|tên_worker|all>`: Tắt/Bật kết nối Minecraft Bot vào server (tiến trình Worker vẫn chạy bình thường)\n- `!proxy [list/mode/add/shared/remove/test/rotate/rebalance/help]`: Quản lý Proxy dùng chung hoặc tự phân phối nhiều Proxy cho Workers\n- `!bothost [list/add/deploy/remind/delete]`: Quản lý Worker trên Bot-Hosting.net & tự động gửi link nhắc hạn 8h sáng\n- `!wispbyte [list/add/remove/check]`: Quản lý đa tài khoản Wispbyte & tự động truy cập Client Panel 24h/lần\n- `!restart [keep|rename] [stt|tên_worker|all]`: Khởi động lại Bot (mặc định `keep` giữ nguyên tên; dùng `rename` để random tên + mật khẩu mới cho 1 hoặc tất cả Worker)\n- `!mode` hoặc `!render`: Chuyển đổi chế độ hiển thị danh sách (Text / Image)\n- `!toggle off/on [lời nhắn]`: Bật/tắt việc nhận Slash Commands từ user khác.\n- `!ai off/on [lời nhắn]`: Bật/tắt tính năng trò chuyện AI với người dùng.\n- `!tracker off/on` (hoặc `!track off/on`): Tắt/bật toàn bộ tính năng theo dõi số dư (ẩn nút & dừng lịch)\n- `!tracker [trang]`: Xem danh sách và trạng thái theo dõi số dư định kỳ (phân trang)\n- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n- `!tracker check`: Kích hoạt vòng lặp check bal cho các người chơi ngay lập tức');
       } else if (command === 'proxy' || command === 'proxies') {
          const sub = (args.shift() || 'list').toLowerCase();
          if (sub === 'help') {
@@ -2579,7 +2675,88 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
            ? '🖼️ **IMAGE** (Tạo bảng HTML 3D Icon 32x32px đính kèm Embed PNG)'
            : '📝 **TEXT** (Dòng chữ Embed truyền thống + Tên Item)';
          await message.channel.send(`✅ Đã chuyển đổi chế độ hiển thị danh sách sang: **${newMode.toUpperCase()}**\n${modeDesc}`);
-      } else if (command === 'status' || command === 'workers') {
+      } else if (command === 'status' || command === 'worker' || command === 'workers') {
+         const sub = (args[0] || '').toLowerCase();
+         const OFF_SUBS = ['off', 'tat', 'stop', 'pause', 'disable'];
+         const ON_SUBS = ['on', 'bat', 'start', 'resume', 'enable'];
+
+         if (sub === 'help' || sub === '?') {
+           return await safeSend(
+             message.channel,
+             '📖 **Hướng dẫn lệnh `!worker` / `!workers` (Quản lý Bật/Tắt Bot trên Worker):**\n' +
+             '• `!workers` hoặc `!status`: Xem danh sách và trạng thái toàn bộ Workers\n' +
+             '• `!worker off <stt|tên_worker>`: Ngắt Minecraft Bot của 1 Worker khỏi server *(tiến trình Worker vẫn chạy)*\n' +
+             '• `!worker off all`: Ngắt Minecraft Bot của **tất cả** Workers khỏi server *(các Worker vẫn chạy)*\n' +
+             '• `!worker on <stt|tên_worker>`: Cho phép Minecraft Bot của 1 Worker kết nối lại vào server\n' +
+             '• `!worker on all`: Cho phép **tất cả** Workers kết nối lại vào server'
+           );
+         }
+
+         if (OFF_SUBS.includes(sub) || ON_SUBS.includes(sub)) {
+           args.shift();
+           const enableBot = ON_SUBS.includes(sub);
+           const targetArg = args.join(' ').trim();
+
+           if (!targetArg) {
+             return await safeSend(
+               message.channel,
+               `⚠️ Vui lòng chỉ định Worker cần ${enableBot ? 'bật' : 'tắt'}: \`!worker ${enableBot ? 'on' : 'off'} <stt|tên_worker|all>\`\n` +
+               `*(Ví dụ: \`!worker ${enableBot ? 'on' : 'off'} 1\` hoặc \`!worker ${enableBot ? 'on' : 'off'} all\`. Dùng \`!status\` để xem số thứ tự).*`
+             );
+           }
+
+           if (targetArg.toLowerCase() === 'all') {
+             const resAll = await queueDispatcher.setAllWorkersActive(
+               enableBot,
+               enableBot ? 'Admin Discord !worker on all' : 'Admin Discord !worker off all'
+             );
+             if (resAll.total === 0) {
+               const barrierEmoji = getCustomEmoji('barrier');
+               return await safeSend(message.channel, `${barrierEmoji} Hiện chưa có Worker nào được cấu hình.`);
+             }
+             const headerIcon = enableBot ? '🟢' : '⏸️';
+             let reply = `${headerIcon} **Đã gửi lệnh ${enableBot ? 'BẬT kết nối Bot vào server' : 'TẮT kết nối Bot khỏi server (Worker vẫn chạy)'} cho ${resAll.successCount}/${resAll.total} Worker:**\n\n`;
+             resAll.results.forEach((r, i) => {
+               const rowIcon = !r.success ? '❌' : (enableBot ? '▶️' : '⏸️');
+               const detail = !r.success
+                 ? `Lỗi: \`${r.error}\``
+                 : (r.pushError ? `Đã lưu trạng thái (chờ đồng bộ: \`${r.pushError}\`)` : (enableBot ? 'Đang kết nối vào server...' : 'Đã ngắt khỏi server, Worker vẫn sống'));
+               reply += `**${i + 1}. [${String(r.type || 'worker').toUpperCase()}] ${r.name}** — ${rowIcon} ${detail}\n`;
+             });
+             return await safeSend(message.channel, reply);
+           }
+
+           const allWorkers = await queueDispatcher.getAllWorkersStatus();
+           const matched = findWorkerBySelector(allWorkers, targetArg);
+           if (!matched) {
+             return await safeSend(
+               message.channel,
+               `⚠️ Không tìm thấy Worker \`${targetArg}\` (hiện có **${allWorkers.length}** Worker). Dùng \`!status\` để xem số thứ tự.`
+             );
+           }
+
+           const powerRes = await queueDispatcher.setWorkerActive(
+             matched.id,
+             enableBot,
+             enableBot ? 'Admin Discord !worker on' : 'Admin Discord !worker off'
+           );
+           if (enableBot) {
+             return await safeSend(
+               message.channel,
+               `▶️ **Đã BẬT lại Worker [${powerRes.name}]!**\n` +
+               `• Bot \`${powerRes.username}\` đang kết nối lại vào server KingMC.`
+             );
+           } else {
+             return await safeSend(
+               message.channel,
+               `⏸️ **Đã TẮT kết nối Bot trên Worker [${powerRes.name}]!**\n` +
+               `• Bot \`${powerRes.username}\` đã rời khỏi server KingMC và không tự vào lại.\n` +
+               `• Tiến trình Worker vẫn đang chạy bình thường${powerRes.pushError ? ` *(Ghi chú: đang chờ đồng bộ mạng: \`${powerRes.pushError}\`)*` : ''}.\n` +
+               `💡 *Dùng \`!worker on ${matched.name}\` để cho Bot vào lại server khi cần.*`
+             );
+           }
+         }
+
          const workers = await queueDispatcher.getAllWorkersStatus();
          if (workers.length === 0) {
            const barrierEmoji = getCustomEmoji('barrier');
@@ -2587,10 +2764,14 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
            return;
          }
 
-         let text = `📊 **DANH SÁCH WORKERS DANG HOẠT ĐỘNG (${workers.length}):**\n\n`;
+         let text = `📊 **DANH SÁCH WORKERS HỆ THỐNG (${workers.length}):**\n\n`;
          workers.forEach((w, idx) => {
            let statusStr = '';
-           if (!w.online) {
+           if (w.isActive === false || w.paused) {
+             statusStr = w.processOnline
+               ? '⏸️ **Đã tắt Bot** *(Worker vẫn đang chạy)*'
+               : '⏸️ **Đã tắt Bot** *(Worker đang offline)*';
+           } else if (!w.online) {
              statusStr = '❌ **Offline**';
            } else if (!w.ready) {
              statusStr = '⏳ **Đang chuẩn bị / Đăng nhập**';
@@ -2610,8 +2791,9 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
            if (w.error) text += `   - Lỗi: \`${w.error}\`\n`;
            text += '\n';
          });
+         text += `💡 *Mẹo: Dùng \`!worker off <stt|all>\` để tắt Bot khỏi server (Worker vẫn chạy), hoặc \`!worker on <stt|all>\` để bật lại.*`;
 
-          await safeSend(message.channel, text);
+         await safeSend(message.channel, text);
       } else if (command === 'restart') {
          const { showHelp, changeName, target } = parseRestartCommandArgs(args);
 

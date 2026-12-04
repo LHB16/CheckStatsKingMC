@@ -5,8 +5,8 @@ import {
   RefreshCw, 
   Activity, 
   RotateCcw, 
-  Play, 
-  Pause, 
+  Power,
+  PowerOff,
   Trash2, 
   Bot, 
   Clock, 
@@ -32,6 +32,7 @@ export default function WorkersPage() {
   const [operatingId, setOperatingId] = useState(null);
   const [restartTarget, setRestartTarget] = useState(null); // { isAll: boolean, id?: string, name?: string, username?: string }
   const [restarting, setRestarting] = useState(false);
+  const [powerAllLoading, setPowerAllLoading] = useState(false);
 
   const fetchWorkers = async () => {
     try {
@@ -66,15 +67,46 @@ export default function WorkersPage() {
     }
   };
 
-  const handleToggle = async (id) => {
+  const handleToggle = async (worker) => {
+    const id = worker.id || worker._id;
+    const nextEnabled = worker.isActive === false || worker.paused;
     setOperatingId(id);
+    setActionMessage(null);
     try {
-      await api.toggleWorker(id);
+      const res = await api.setWorkerPower(id, nextEnabled);
+      setActionMessage({
+        type: 'success',
+        text: res.message || (nextEnabled
+          ? `Đã bật lại kết nối Bot vào server cho "${worker.name}".`
+          : `Đã tắt kết nối Bot khỏi server cho "${worker.name}" (Worker vẫn chạy).`)
+      });
       await fetchWorkers();
     } catch (err) {
-      alert(`Lỗi: ${err.message}`);
+      setActionMessage({ type: 'error', text: `Lỗi: ${err.message}` });
     } finally {
       setOperatingId(null);
+    }
+  };
+
+  const handleSetAllPower = async (enabled) => {
+    const confirmMsg = enabled
+      ? 'Bạn muốn BẬT lại kết nối Minecraft Bot vào server cho tất cả các Worker?'
+      : 'Bạn muốn TẮT kết nối Minecraft Bot khỏi server cho tất cả các Worker?\n(Lưu ý: Tiến trình của các Worker vẫn tiếp tục chạy bình thường).';
+    if (!window.confirm(confirmMsg)) return;
+
+    setPowerAllLoading(true);
+    setActionMessage(null);
+    try {
+      const res = await api.setAllWorkersPower(enabled);
+      setActionMessage({
+        type: 'success',
+        text: res.message || (enabled ? 'Đã bật tất cả Worker Bot.' : 'Đã tắt tất cả Worker Bot khỏi server.')
+      });
+      await fetchWorkers();
+    } catch (err) {
+      setActionMessage({ type: 'error', text: `Lỗi thao tác hàng loạt: ${err.message}` });
+    } finally {
+      setPowerAllLoading(false);
     }
   };
 
@@ -96,7 +128,8 @@ export default function WorkersPage() {
     try {
       const res = await api.pingWorker(id);
       if (res.data?.success) {
-        alert(`Ping thành công! Độ trễ: ${res.data.latency}ms | Bot: ${res.data.botUsername || 'Chưa đăng nhập'}`);
+        const pausedInfo = res.data.paused ? ' | Trạng thái Bot: Đang tạm tắt khỏi server (Worker vẫn sống)' : '';
+        alert(`Ping Worker thành công! Độ trễ: ${res.data.latency}ms | Tài khoản Bot: ${res.data.botUsername || 'Chưa đăng nhập'}${pausedInfo}`);
       } else {
         alert(`Không thể kết nối tới Worker: ${res.data?.lastError || 'Timeout'}`);
       }
@@ -163,6 +196,9 @@ export default function WorkersPage() {
     }
   };
 
+  const activeCount = workers.filter(w => w.isActive !== false && !w.paused).length;
+  const pausedCount = workers.length - activeCount;
+
   return (
     <div className="space-y-6">
       {/* Action Header */}
@@ -173,7 +209,7 @@ export default function WorkersPage() {
             <span>Danh sách Worker Node Vệ Tinh</span>
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Dữ liệu Worker được lưu trữ an toàn trong MongoDB. Tự động chia tải Round-Robin khi thực thi lệnh.
+            Có thể tạm tắt Bot khỏi server Minecraft mà vẫn giữ tiến trình Worker chạy nền & sẵn sàng bật lại tức thì.
           </p>
         </div>
 
@@ -186,10 +222,32 @@ export default function WorkersPage() {
             <span>Làm mới</span>
           </button>
 
-          {workers.length > 0 && (
+          {pausedCount > 0 && (
+            <button
+              onClick={() => handleSetAllPower(true)}
+              disabled={powerAllLoading || restarting}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 text-xs font-semibold border border-emerald-500/30 transition-all cursor-pointer disabled:opacity-50"
+            >
+              <Power className="w-3.5 h-3.5" strokeWidth={1.75} />
+              <span>Bật Tất Cả ({pausedCount})</span>
+            </button>
+          )}
+
+          {activeCount > 0 && (
+            <button
+              onClick={() => handleSetAllPower(false)}
+              disabled={powerAllLoading || restarting}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-500/10 hover:bg-sky-500/20 text-sky-300 text-xs font-semibold border border-sky-500/30 transition-all cursor-pointer disabled:opacity-50"
+            >
+              <PowerOff className="w-3.5 h-3.5" strokeWidth={1.75} />
+              <span>Tắt Tất Cả Bot</span>
+            </button>
+          )}
+
+          {activeCount > 0 && (
             <button
               onClick={() => setRestartTarget({ isAll: true })}
-              disabled={restarting}
+              disabled={restarting || powerAllLoading}
               className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 text-xs font-semibold border border-amber-500/30 transition-all cursor-pointer disabled:opacity-50"
             >
               <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -257,7 +315,8 @@ export default function WorkersPage() {
             const isLocal = worker.type === 'local';
             const isBusy = worker.busy;
             const isOnline = worker.online;
-            const isActive = worker.isActive;
+            const isActive = worker.isActive !== false && !worker.paused;
+            const isProcessOnline = Boolean(worker.processOnline);
             const isOperating = operatingId === (worker.id || worker._id);
 
             return (
@@ -265,7 +324,7 @@ export default function WorkersPage() {
                 key={worker.id || worker._id}
                 className={`bg-slate-900/70 border rounded-2xl p-5 flex flex-col justify-between transition-all ${
                   !isActive 
-                    ? 'border-slate-800/50 opacity-60' 
+                    ? 'border-sky-900/40 bg-slate-900/50' 
                     : isOnline 
                       ? 'border-slate-800 hover:border-slate-700 shadow-sm' 
                       : 'border-rose-950/40'
@@ -283,15 +342,17 @@ export default function WorkersPage() {
                           </span>
                         )}
                       </div>
-                      <p className="text-xs text-slate-400 font-mono truncate max-w-[220px] mt-0.5">
+                      <p className="text-xs text-slate-400 font-mono truncate max-w-[200px] mt-0.5">
                         {worker.url}
                       </p>
                     </div>
 
                     {/* Status Badge */}
-                    <span className={`text-[11px] font-medium px-2 py-0.5 rounded-full border flex items-center gap-1.5 ${
+                    <span className={`text-[11px] font-medium px-2 py-0.5 rounded-full border flex items-center gap-1.5 shrink-0 ${
                       !isActive
-                        ? 'bg-slate-800 text-slate-400 border-slate-700'
+                        ? isProcessOnline
+                          ? 'bg-sky-500/10 text-sky-300 border-sky-500/30'
+                          : 'bg-slate-800 text-slate-400 border-slate-700'
                         : isBusy
                           ? 'bg-amber-500/10 text-amber-400 border-amber-500/30'
                           : isOnline
@@ -300,7 +361,9 @@ export default function WorkersPage() {
                     }`}>
                       <span className={`w-1.5 h-1.5 rounded-full ${
                         !isActive 
-                          ? 'bg-slate-500' 
+                          ? isProcessOnline
+                            ? 'bg-sky-400'
+                            : 'bg-slate-500' 
                           : isBusy 
                             ? 'bg-amber-400 animate-pulse' 
                             : isOnline 
@@ -308,7 +371,13 @@ export default function WorkersPage() {
                               : 'bg-rose-400'
                       }`} />
                       <span>
-                        {!isActive ? 'Tạm dừng' : isBusy ? 'Đang bận' : isOnline ? 'Online' : 'Offline'}
+                        {!isActive
+                          ? (isProcessOnline ? 'Đã tắt Bot • Worker chạy' : 'Đã tắt Bot')
+                          : isBusy
+                            ? 'Đang bận'
+                            : isOnline
+                              ? 'Online'
+                              : 'Offline'}
                       </span>
                     </span>
                   </div>
@@ -374,29 +443,35 @@ export default function WorkersPage() {
                 {/* Card Action Buttons */}
                 <div className="mt-4 pt-2 flex items-center justify-between gap-1.5">
                   <div className="flex items-center gap-1">
-                    {!isLocal && (
-                      <button
-                        onClick={() => handleToggle(worker.id || worker._id)}
-                        disabled={isOperating}
-                        title={isActive ? 'Tạm dừng nhận tác vụ' : 'Kích hoạt lại'}
-                        className={`p-2 rounded-lg border text-xs font-medium transition-all cursor-pointer ${
-                          isActive 
-                            ? 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700' 
-                            : 'bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
-                        }`}
-                      >
-                        {isActive ? (
-                          <Pause className="w-3.5 h-3.5" strokeWidth={1.75} />
-                        ) : (
-                          <Play className="w-3.5 h-3.5" strokeWidth={1.75} />
-                        )}
-                      </button>
-                    )}
+                    <button
+                      onClick={() => handleToggle(worker)}
+                      disabled={isOperating || powerAllLoading}
+                      title={isActive
+                        ? 'Ngắt Minecraft Bot khỏi server (Worker vẫn tiếp tục chạy)'
+                        : 'Cho phép Minecraft Bot kết nối lại vào server'}
+                      className={`px-2.5 py-2 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-40 ${
+                        isActive 
+                          ? 'bg-slate-800 hover:bg-rose-500/15 hover:text-rose-300 hover:border-rose-500/30 text-slate-300 border-slate-700' 
+                          : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/30'
+                      }`}
+                    >
+                      {isActive ? (
+                        <>
+                          <PowerOff className="w-3.5 h-3.5" strokeWidth={1.75} />
+                          <span>Tắt Bot</span>
+                        </>
+                      ) : (
+                        <>
+                          <Power className="w-3.5 h-3.5" strokeWidth={1.75} />
+                          <span>Bật Bot</span>
+                        </>
+                      )}
+                    </button>
 
                     <button
                       onClick={() => handlePing(worker.id || worker._id)}
-                      disabled={isOperating || !isActive}
-                      title="Kiểm tra kết nối và đo ping"
+                      disabled={isOperating}
+                      title="Kiểm tra kết nối tiến trình Worker và đo ping"
                       className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-xs transition-all cursor-pointer disabled:opacity-40"
                     >
                       <Activity className={`w-3.5 h-3.5 ${isOperating ? 'animate-spin text-emerald-400' : ''}`} strokeWidth={1.75} />

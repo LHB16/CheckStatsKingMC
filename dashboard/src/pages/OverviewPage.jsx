@@ -122,7 +122,9 @@ export default function OverviewPage({ overviewData, onRefresh, onNavigate }) {
           </div>
           <div className="mt-2 text-xs text-slate-400 flex items-center gap-1.5">
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            <span>{workers.busy || 0} đang bận xử lý</span>
+            <span>
+              {workers.busy || 0} đang bận{workers.paused ? ` • ${workers.paused} tạm tắt Bot` : ''}
+            </span>
             <ArrowUpRight className="w-3.5 h-3.5 ml-auto text-slate-400 group-hover:text-emerald-400 transition-colors" strokeWidth={1.75} />
           </div>
         </div>
