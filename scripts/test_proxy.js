@@ -385,7 +385,66 @@ async function testSatelliteAndBotSync() {
   assert.notStrictEqual(standbyPoll.command, 'update_proxy', 'Standby Master không được tự gửi update_proxy');
   qd.setLeadershipCheck(null);
 
-  console.log('✅ [4/5] Satellite Long-Poll Sync & PersistentBot.setProxy tests passed');
+  // Kiểm tra lỗi đứt mạng ECONNRESET sau khi spawn (chưa Ready) phải cộng dồn consecutiveProxyErrors, còn kick xác minh bình thường thì không đếm lỗi Proxy
+  const EventEmitter = require('events');
+  const netTestBot = new PersistentBot(
+    { username: 'TestNetBot', password: 'pw', authType: 'offline' },
+    ['127.0.0.1'],
+    25565,
+    assignedProxy
+  );
+  const emittedProxyErrors = [];
+  netTestBot.on('proxyError', (ev) => emittedProxyErrors.push(ev));
+
+  // Mô phỏng Phiên 1: Bị server kick "XÁC MINH THÀNH CÔNG!" rồi đóng socket -> KHÔNG được tính là lỗi Proxy
+  const fakeBot1 = new EventEmitter();
+  fakeBot1._client = new EventEmitter();
+  netTestBot.bot = fakeBot1;
+  const conn1 = {
+    seq: 1,
+    activeProxy: netTestBot.proxyConfig,
+    serverKicked: false,
+    proxyErrorCounted: false,
+    networkErrorMsg: '',
+    reachedReady: false
+  };
+  netTestBot._activeConnState = conn1;
+  netTestBot.registerEvents(fakeBot1, conn1);
+  fakeBot1.emit('kicked', 'XÁC MINH THÀNH CÔNG! Vui lòng vào lại server');
+  fakeBot1.emit('error', new Error('read ECONNRESET'));
+  fakeBot1.emit('end', 'socketClosed');
+  if (netTestBot.reconnectTimeout) clearTimeout(netTestBot.reconnectTimeout);
+  assert.strictEqual(netTestBot.consecutiveProxyErrors, 0, 'Kick xác minh từ server không được tính là lỗi Proxy');
+  assert.strictEqual(emittedProxyErrors.length, 0);
+
+  // Mô phỏng Phiên 2 & Phiên 3: Đã spawn vào Lobby nhưng bị đứt ECONNRESET trước khi Ready -> phải tăng lên 1 rồi 2 (không bị xóa về 0 khi spawn lại)
+  for (let round = 1; round <= 2; round++) {
+    const fakeBotErr = new EventEmitter();
+    fakeBotErr._client = new EventEmitter();
+    fakeBotErr.players = {};
+    fakeBotErr.entity = { position: { x: 0.5, y: 41.0, z: 0.8 } };
+    netTestBot.bot = fakeBotErr;
+    const connErr = {
+      seq: 10 + round,
+      activeProxy: netTestBot.proxyConfig,
+      serverKicked: false,
+      proxyErrorCounted: false,
+      networkErrorMsg: '',
+      reachedReady: false
+    };
+    netTestBot._activeConnState = connErr;
+    netTestBot.registerEvents(fakeBotErr, connErr);
+    fakeBotErr.emit('spawn');
+    netTestBot.clearAllTimers();
+    fakeBotErr.emit('error', new Error('read ECONNRESET'));
+    fakeBotErr.emit('end', 'socketClosed');
+    if (netTestBot.reconnectTimeout) clearTimeout(netTestBot.reconnectTimeout);
+    assert.strictEqual(netTestBot.consecutiveProxyErrors, round, `Lần đứt ECONNRESET thứ ${round} phải giữ nguyên bộ đếm = ${round}`);
+  }
+  assert.strictEqual(emittedProxyErrors.length, 2);
+  assert.strictEqual(emittedProxyErrors[1].consecutiveErrors, 2);
+
+  console.log('✅ [4/5] Satellite Long-Poll Sync, ECONNRESET Proxy-Error Tracking & PersistentBot.setProxy tests passed');
 }
 
 (async () => {

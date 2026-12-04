@@ -527,7 +527,10 @@ if (BOT_ROLE === 'worker' || BOT_ROLE === 'standalone') {
   localMcBot.on('proxyError', async ({ proxy, error, consecutiveErrors }) => {
     if (consecutiveErrors >= 2) {
       console.warn(`[Worker] ⚠️ Proxy [${proxy?.maskedUrl || 'N/A'}] lỗi liên tiếp ${consecutiveErrors} lần (${error}). Đang yêu cầu xoay Proxy mới...`);
-      await reportProxyIssueAndRotate('proxy_error', error);
+      const rotRes = await reportProxyIssueAndRotate('proxy_error', error);
+      if (!rotRes || (!rotRes.rotated && !rotRes.throttled)) {
+        console.warn(`[Worker] ℹ️ Chưa có Proxy dự phòng khả dụng khác để xoay (hãy thêm Proxy dự phòng vào kho Master nếu lỗi mạng tiếp diễn).`);
+      }
     }
   });
 

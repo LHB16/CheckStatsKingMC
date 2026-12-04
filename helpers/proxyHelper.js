@@ -627,6 +627,12 @@ async function createProxySocket({
       host: normalized.host,
       port: normalized.port
     });
+    if (typeof sock.setNoDelay === 'function') {
+      sock.setNoDelay(true);
+    }
+    if (typeof sock.setKeepAlive === 'function') {
+      sock.setKeepAlive(true, 15000);
+    }
 
     let settled = false;
     const timer = setTimeout(() => {
@@ -688,6 +694,12 @@ async function createProxySocket({
 
     clearTimeout(handshakeTimer);
     socket.setTimeout(0);
+    if (typeof socket.setNoDelay === 'function') {
+      socket.setNoDelay(true);
+    }
+    if (typeof socket.setKeepAlive === 'function') {
+      socket.setKeepAlive(true, 15000);
+    }
     return { socket, resolvedTarget: target, proxy: normalized };
   } catch (err) {
     if (handshakeTimer) clearTimeout(handshakeTimer);

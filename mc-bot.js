@@ -14,9 +14,11 @@ const { parseProxyString, getProxySignature, createProxySocket } = require('./he
 // - Tọa độ 2: Sảnh chính chọn cụm (/menu)
 const LOBBY_AUTH_COORD = { x: 4.50, y: 119.00, z: 3.50, tolXZ: 2.0, tolY: 3.0 };
 const LOBBY_MENU_COORD = { x: 0.50, y: 41.00, z: 0.80, tolXZ: 2.0, tolY: 3.0 };
+const MENU_INITIAL_DELAY_MS = 3500;
 const MENU_RETRY_ATTEMPTS = 3;
-const MENU_RETRY_INTERVAL_MS = 2000;
-const MAX_LOBBY_MENU_CYCLES = 5;
+const MENU_RETRY_INTERVAL_MS = 3500;
+const MENU_RETRY_PAUSE_MS = 1500;
+const MAX_LOBBY_MENU_CYCLES = 4;
 
 function isNearCoord(pos, target) {
   if (!pos || !target) return false;
@@ -407,6 +409,27 @@ function checkServerMaintenance(text) {
          (t.includes('4h30') && t.includes('5h'));
 }
 
+function isNetworkTransportError(text) {
+  if (!text) return false;
+  const lower = String(text).toLowerCase();
+  return (
+    lower.includes('econnreset') ||
+    lower.includes('etimedout') ||
+    lower.includes('epipe') ||
+    lower.includes('econnrefused') ||
+    lower.includes('ehostunreach') ||
+    lower.includes('enetunreach') ||
+    lower.includes('econnaborted') ||
+    lower.includes('socket hang up') ||
+    lower.includes('keepaliveerror') ||
+    lower.includes('timed out') ||
+    lower.includes('readtimeoutexception') ||
+    lower.includes('proxy connection failed') ||
+    lower.includes('connect watchdog timeout') ||
+    lower.includes('stuck at lobby menu')
+  );
+}
+
 class PersistentBot extends EventEmitter {
   constructor(credentials, hosts, port, proxyConfig = null) {
     super();
@@ -597,6 +620,8 @@ class PersistentBot extends EventEmitter {
     this.isIpLimited = false;
     this.isMaintenanceKick = false;
     this.antiSpamDelayMs = 0;
+    this.consecutiveProxyErrors = 0;
+    this.lastProxyError = '';
     this.connectSeq++;
 
     if (this.bot && this.hasSocketAttached) {
@@ -659,6 +684,15 @@ class PersistentBot extends EventEmitter {
     this.lastLobbyRoutineAt = 0;
     const seq = ++this.connectSeq;
     const activeProxy = this.proxyConfig ? { ...this.proxyConfig } : null;
+    const connState = {
+      seq,
+      activeProxy,
+      serverKicked: false,
+      proxyErrorCounted: false,
+      networkErrorMsg: '',
+      reachedReady: false
+    };
+    this._activeConnState = connState;
 
     const host = this.hosts[this.currentHostIndex];
     if (activeProxy) {
@@ -681,7 +715,8 @@ class PersistentBot extends EventEmitter {
       port: this.port,
       username: this.credentials.username,
       version: '1.20.1',
-      viewDistance: 'tiny', // Tối ưu Wispbyte: Giảm tải nén/giải nén chunk & entities từ KingMC
+      viewDistance: 2, // Tối thiểu hợp lệ (5x5 = 25 chunks thay vì 'tiny'=6 -> 169 chunks), giảm ~85% băng thông tải chunk qua Proxy
+      checkTimeoutInterval: 60000, // Tăng ngưỡng Keep-Alive lên 60s để chịu tải lúc chuyển cụm Velocity qua Proxy
       physicsEnabled: true, // Mặc định BẬT vật lý khi ở sảnh để tiếp đất & chọn menu ổn định
       hideErrors: true, // Ẩn lỗi chunk & packet không tương thích để tránh tràn console
       logErrors: false, // Tắt tự động dump stack trace lỗi từ Mineflayer, để bot tự kiểm soát log
@@ -718,8 +753,6 @@ class PersistentBot extends EventEmitter {
               return;
             }
             this.hasSocketAttached = true;
-            this.consecutiveProxyErrors = 0;
-            this.lastProxyError = '';
             console.log(`[MC-Bot] 🔌 Đã thiết lập Tunnel Proxy [${activeProxy.maskedUrl}] ➔ ${resolvedTarget.host}:${resolvedTarget.port}!`);
             client.setSocket(socket);
             client.emit('connect');
@@ -727,6 +760,7 @@ class PersistentBot extends EventEmitter {
           .catch((err) => {
             if (seq !== this.connectSeq) return;
             const errMsg = err && err.message ? err.message : String(err);
+            connState.proxyErrorCounted = true;
             this.consecutiveProxyErrors++;
             this.lastProxyError = errMsg;
             console.error(`[MC-Bot] ❌ Lỗi kết nối qua Proxy [${activeProxy.maskedUrl}] (lần ${this.consecutiveProxyErrors}): ${errMsg}`);
@@ -761,6 +795,11 @@ class PersistentBot extends EventEmitter {
         this.bot._client.on('connect', () => {
           if (this.bot !== botRef) return;
           this.hasSocketAttached = true;
+          const rawSock = this.bot._client && this.bot._client.socket;
+          if (rawSock) {
+            if (typeof rawSock.setNoDelay === 'function') rawSock.setNoDelay(true);
+            if (typeof rawSock.setKeepAlive === 'function') rawSock.setKeepAlive(true, 15000);
+          }
           console.log(`[MC-Bot] 🔌 TCP Socket đã kết nối thành công tới ${host}:${this.port}${activeProxy ? ` (qua ${activeProxy.maskedUrl})` : ''}! Đang gửi packet bắt tay (handshake)...`);
         });
         this.bot._client.on('error', (err) => {
@@ -772,6 +811,9 @@ class PersistentBot extends EventEmitter {
             msg.includes('chunk failed to load')
           ) {
             return;
+          }
+          if (!connState.networkErrorMsg && isNetworkTransportError(msg)) {
+            connState.networkErrorMsg = msg;
           }
           console.error(`[MC-Bot] ❌ TCP Socket gặp lỗi [${host}:${this.port}]: ${msg}`);
         });
@@ -796,7 +838,8 @@ class PersistentBot extends EventEmitter {
       if (seq !== this.connectSeq || this.bot !== botRef) return;
       if (!this.isBotOnline) {
         console.warn(`[MC-Bot] ⚠️ Quá 40s chưa spawn vào ${host}:${this.port}${activeProxy ? ` (Proxy: ${activeProxy.maskedUrl})` : ''}. Đang đóng kết nối treo để kết nối lại...`);
-        if (activeProxy) {
+        if (activeProxy && !connState.proxyErrorCounted) {
+          connState.proxyErrorCounted = true;
           this.consecutiveProxyErrors++;
           this.lastProxyError = 'Connect watchdog timeout (40s)';
           this.emit('proxyError', {
@@ -824,10 +867,10 @@ class PersistentBot extends EventEmitter {
     }, 40000);
     this.afkTimers.push(connectWatchdog);
 
-    this.registerEvents(botRef);
+    this.registerEvents(botRef, connState);
   }
 
-  registerEvents(botRef = this.bot) {
+  registerEvents(botRef = this.bot, connState = this._activeConnState || null) {
     botRef.on('error', (err) => {
       if (this.bot !== botRef) return;
       const msg = err && err.message ? err.message : String(err);
@@ -843,6 +886,10 @@ class PersistentBot extends EventEmitter {
         return;
       }
 
+      if (connState && !connState.networkErrorMsg && isNetworkTransportError(msg)) {
+        connState.networkErrorMsg = msg;
+      }
+
       console.error(`[MC-Bot] Lỗi kết nối: ${msg}`);
     });
 
@@ -854,6 +901,13 @@ class PersistentBot extends EventEmitter {
       console.warn(`[MC-Bot] Bị kick: ${cleanReason}`);
 
       const lowerReason = (cleanReason + ' ' + rawReasonStr).toLowerCase();
+      if (connState) {
+        if (lowerReason.includes('timed out') || lowerReason.includes('readtimeoutexception')) {
+          if (!connState.networkErrorMsg) connState.networkErrorMsg = `Server kick timeout: ${cleanReason}`;
+        } else {
+          connState.serverKicked = true;
+        }
+      }
       if (checkServerMaintenance(lowerReason)) {
         console.warn(`[MC-Bot] 🛠️ Máy chủ KingMC đang bảo trì định kỳ. Giãn cách 10 phút mới kết nối lại: ${cleanReason}`);
         this.isMaintenanceKick = true;
@@ -899,6 +953,36 @@ class PersistentBot extends EventEmitter {
       this.fastReconnectOnce = false;
       this.suppressNextDisconnectAlert = false;
 
+      const reasonStr = String(reason || '');
+      const isIntentionalEnd =
+        suppressAlert ||
+        isFastReconnect ||
+        this.isIpLimited ||
+        this.isMaintenanceKick ||
+        reasonStr.includes('Proxy configuration updated') ||
+        reasonStr.includes('Sync credentials') ||
+        reasonStr.includes('Reconnecting due to') ||
+        reasonStr.includes('Manual restart') ||
+        reasonStr.includes('Console manual') ||
+        reasonStr.includes('Remote ') ||
+        reasonStr.includes('Satellite remote');
+
+      if (connState && connState.activeProxy && !connState.proxyErrorCounted && !connState.serverKicked && !isIntentionalEnd) {
+        const hasTransportErr = Boolean(connState.networkErrorMsg) || isNetworkTransportError(reasonStr);
+        if (hasTransportErr || !connState.reachedReady) {
+          connState.proxyErrorCounted = true;
+          const errDetail = connState.networkErrorMsg || reasonStr || 'Mất kết nối đột ngột qua Proxy trước khi Ready';
+          this.consecutiveProxyErrors++;
+          this.lastProxyError = errDetail;
+          console.warn(`[MC-Bot] ⚠️ Kết nối qua Proxy [${connState.activeProxy.maskedUrl}] đứt đột ngột (lần ${this.consecutiveProxyErrors}): ${errDetail}`);
+          this.emit('proxyError', {
+            proxy: connState.activeProxy,
+            error: errDetail,
+            consecutiveErrors: this.consecutiveProxyErrors
+          });
+        }
+      }
+
       const antiSpamDelay = this.antiSpamDelayMs || 0;
       this.antiSpamDelayMs = 0;
 
@@ -934,8 +1018,6 @@ class PersistentBot extends EventEmitter {
       const isFirstSpawn = !hasInitialSpawned;
       hasInitialSpawned = true;
       this.isBotOnline = true;
-      this.consecutiveProxyErrors = 0;
-      this.lastProxyError = '';
       this.antiSpamDelayMs = 0;
 
       if (isFirstSpawn) {
@@ -968,8 +1050,8 @@ class PersistentBot extends EventEmitter {
         this.handleAuthZoneEntered('spawn');
       } else if (zone === 'menu') {
         if (!this.afkRoutineRunning || this.isReady) {
-          this.resetToLobbyState('Spawn tại Tọa độ 2 (Sảnh /menu)');
-          this.startMenuLobbyRoutine({ delayBeforeStartMs: MENU_RETRY_INTERVAL_MS, cycleCount: 0, forceRestart: true });
+          this.resetToLobbyState('Spawn tại Tọa độ 2 (Sảnh /menu)', { preserveLogin: true });
+          this.startMenuLobbyRoutine({ delayBeforeStartMs: MENU_INITIAL_DELAY_MS, cycleCount: 0, forceRestart: true });
         }
       } else if (isFirstSpawn) {
         console.log(`[MC-Bot] ℹ️ Đang ở khu vực khác (${this.formatCurrentPos()}), chờ chuyển sang Tọa độ 1 hoặc Tọa độ 2...`);
@@ -1067,7 +1149,9 @@ class PersistentBot extends EventEmitter {
         lowerMsg.includes('đăng ký thành công') ||
         lowerMsg.includes('dang ky thanh cong') ||
         lowerMsg.includes('bạn đã đăng nhập') ||
-        lowerMsg.includes('ban da dang nhap');
+        lowerMsg.includes('ban da dang nhap') ||
+        lowerMsg.includes('phiên đăng nhập đã được kết nối') ||
+        lowerMsg.includes('phien dang nhap da duoc ket noi');
       if (isLobbyLoginSuccess && !this.isReady) {
         this.pendingRegisterPrompt = false;
         this.lobbyLoggedIn = true;
@@ -1079,7 +1163,7 @@ class PersistentBot extends EventEmitter {
         if (zone === 'menu') {
           if (!this.afkRoutineRunning) {
             console.log(`[MC-Bot] ✅ Đã xác nhận vào Tọa độ 2 (${this.formatCurrentPos()}). Chuẩn bị mở /menu vào KingSMP...`);
-            this.startMenuLobbyRoutine({ delayBeforeStartMs: MENU_RETRY_INTERVAL_MS, cycleCount: 0 });
+            this.startMenuLobbyRoutine({ delayBeforeStartMs: MENU_INITIAL_DELAY_MS, cycleCount: 0 });
           }
         } else {
           // Chat báo đăng nhập thành công trước khi packet chuyển sang Tọa độ 2 tới -> đợi ngắn kiểm tra lại
@@ -1088,7 +1172,7 @@ class PersistentBot extends EventEmitter {
             console.log(`[MC-Bot] ✅ Đăng nhập thành công tại (${this.formatCurrentPos()}), đang chờ chuyển sang Tọa độ 2...`);
             const waitCoord2Timer = setTimeout(() => {
               if (!this.isReady && this.isBotOnline && !this.afkRoutineRunning && this.getLobbyZone() === 'menu') {
-                this.startMenuLobbyRoutine({ delayBeforeStartMs: MENU_RETRY_INTERVAL_MS, cycleCount: 0 });
+                this.startMenuLobbyRoutine({ delayBeforeStartMs: MENU_INITIAL_DELAY_MS, cycleCount: 0 });
               }
             }, 2500);
             this.afkTimers.push(waitCoord2Timer);
@@ -1105,8 +1189,8 @@ class PersistentBot extends EventEmitter {
           this.resetToLobbyState('Phát hiện chuyển về Tọa độ 1 (Auth)');
           this.handleAuthZoneEntered('chat_kingmc');
         } else if (zone === 'menu') {
-          this.resetToLobbyState('Phát hiện chuyển về Tọa độ 2 (Lobby)');
-          this.startMenuLobbyRoutine({ delayBeforeStartMs: MENU_RETRY_INTERVAL_MS, cycleCount: 0, forceRestart: true });
+          this.resetToLobbyState('Phát hiện chuyển về Tọa độ 2 (Lobby)', { preserveLogin: true });
+          this.startMenuLobbyRoutine({ delayBeforeStartMs: MENU_INITIAL_DELAY_MS, cycleCount: 0, forceRestart: true });
         } else {
           console.log(`[MC-Bot] Có chữ kingmc.vn nhưng Toạ độ không phải Lobby (${this.formatCurrentPos()}). Bỏ qua...`);
         }
@@ -1412,10 +1496,12 @@ class PersistentBot extends EventEmitter {
     return 'other';
   }
 
-  resetToLobbyState(reason = '') {
+  resetToLobbyState(reason = '', { preserveLogin = false } = {}) {
     this.setPhysicsEnabled(true, reason || 'Đang ở khu vực Lobby');
     this.isReady = false;
-    this.lobbyLoggedIn = false;
+    if (!preserveLogin) {
+      this.lobbyLoggedIn = false;
+    }
     this.clearAllTimers();
     if (this.statsPromiseReject) {
       this.statsPromiseReject(new Error('Bot bị chuyển về lobby (yêu cầu đăng nhập lại).'));
@@ -1461,7 +1547,7 @@ class PersistentBot extends EventEmitter {
     this.afkTimers.push(this.authFallbackTimer);
   }
 
-  startMenuLobbyRoutine({ delayBeforeStartMs = MENU_RETRY_INTERVAL_MS, cycleCount = 0, forceRestart = false } = {}) {
+  startMenuLobbyRoutine({ delayBeforeStartMs = MENU_INITIAL_DELAY_MS, cycleCount = 0, forceRestart = false } = {}) {
     if (!this.bot || !this.isBotOnline) return;
     if (this.afkRoutineRunning && !forceRestart && cycleCount === 0) {
       return;
@@ -1473,8 +1559,8 @@ class PersistentBot extends EventEmitter {
     const routineSeq = ++this.menuRoutineSeq;
 
     console.log(
-      `[MC-Bot] 📍 Đã vào Tọa độ 2 (${this.formatCurrentPos()}). Sẽ mở /menu sau ${Math.round(delayBeforeStartMs / 1000)}s ` +
-      `(thử ${MENU_RETRY_ATTEMPTS} lần, mỗi lần ${MENU_RETRY_INTERVAL_MS / 1000}s; chu kỳ ${cycleCount + 1}/${MAX_LOBBY_MENU_CYCLES})...`
+      `[MC-Bot] 📍 Đã vào Tọa độ 2 (${this.formatCurrentPos()}). Sẽ mở /menu sau ${(delayBeforeStartMs / 1000).toFixed(1)}s ` +
+      `(thử ${MENU_RETRY_ATTEMPTS} lần, chờ tối đa ${(MENU_RETRY_INTERVAL_MS / 1000).toFixed(1)}s/lần; chu kỳ ${cycleCount + 1}/${MAX_LOBBY_MENU_CYCLES})...`
     );
 
     const openMenuAndJoin = async () => {
@@ -1498,17 +1584,13 @@ class PersistentBot extends EventEmitter {
           return;
         }
 
-        const attemptStart = Date.now();
         console.log(`[MC-Bot] Đang gõ /menu tại Tọa độ 2 (Lần ${attempt}/${MENU_RETRY_ATTEMPTS})...`);
         this.bot.chat('/menu');
         menuWindow = await waitForGuiUpdate(this.bot, MENU_RETRY_INTERVAL_MS);
         if (!menuWindow) menuWindow = this.bot.currentWindow;
 
         if (!menuWindow && attempt < MENU_RETRY_ATTEMPTS) {
-          const remainingMs = Math.max(0, MENU_RETRY_INTERVAL_MS - (Date.now() - attemptStart));
-          if (remainingMs > 0) {
-            await new Promise(r => setTimeout(r, remainingMs));
-          }
+          await new Promise(r => setTimeout(r, MENU_RETRY_PAUSE_MS));
         }
       }
 
@@ -1520,13 +1602,20 @@ class PersistentBot extends EventEmitter {
           return;
         }
         if (cycleCount + 1 >= MAX_LOBBY_MENU_CYCLES) {
-          console.error(`[MC-Bot] ❌ Không mở được /menu sau ${MAX_LOBBY_MENU_CYCLES} chu kỳ (/dn + 3 lần /menu). Đang kết nối lại...`);
+          console.error(`[MC-Bot] ❌ Không mở được /menu sau ${MAX_LOBBY_MENU_CYCLES} chu kỳ tại Tọa độ 2. Đang kết nối lại...`);
           this.bot.end('Stuck at Lobby menu after max /dn retry cycles');
           return;
         }
 
-        console.warn(`[MC-Bot] ⚠️ Không mở được /menu sau ${MENU_RETRY_ATTEMPTS} lần thử tại Tọa độ 2. Đang gõ /dn rồi làm lại...`);
-        this.sendAuthCommand(this.pendingRegisterPrompt ? 'dk' : 'dn', 'Retry /dn sau khi /menu thất bại 3 lần');
+        // Chỉ gửi lại /dn nếu chưa xác nhận đăng nhập sảnh hoặc ở các chu kỳ lẻ để tránh spam lệnh thừa gây nghẽn Proxy
+        const shouldRetryAuth = !this.lobbyLoggedIn || (cycleCount % 2 === 1);
+        if (shouldRetryAuth) {
+          console.warn(`[MC-Bot] ⚠️ Không mở được /menu sau ${MENU_RETRY_ATTEMPTS} lần thử tại Tọa độ 2. Đang gõ /dn rồi làm lại...`);
+          this.sendAuthCommand(this.pendingRegisterPrompt ? 'dk' : 'dn', 'Retry /dn sau khi /menu thất bại 3 lần');
+        } else {
+          console.warn(`[MC-Bot] ⚠️ Chưa nhận được GUI /menu sau ${MENU_RETRY_ATTEMPTS} lần thử (có thể do trễ mạng Proxy). Tạm nghỉ 3s rồi thử chu kỳ tiếp theo...`);
+        }
+
         const retryCycleTimer = setTimeout(() => {
           if (!this.bot || !this.isBotOnline || this.isReady) return;
           this.startMenuLobbyRoutine({
@@ -1534,14 +1623,36 @@ class PersistentBot extends EventEmitter {
             cycleCount: cycleCount + 1,
             forceRestart: true
           });
-        }, 2000);
+        }, shouldRetryAuth ? 2000 : 3000);
         this.afkTimers.push(retryCycleTimer);
         return;
       }
 
-      console.log(`[MC-Bot] 🎯 Đã mở GUI menu. Đang click slot 24 (KingSMP)...`);
+      // Chờ ngắn tối đa 450ms nếu packet window_items (chứa slot 24 & stateId) đang tới trễ qua Proxy
+      if (menuWindow && menuWindow.slots && !menuWindow.slots[24]) {
+        await waitForGuiUpdate(this.bot, 450);
+        if (this.bot && this.bot.currentWindow) {
+          menuWindow = this.bot.currentWindow;
+        }
+      }
+
+      let smpSlot = 24;
+      if (menuWindow && Array.isArray(menuWindow.slots) && !menuWindow.slots[24]) {
+        const maxMenuSlots = Math.min(menuWindow.inventoryStart || 54, menuWindow.slots.length);
+        for (let i = 0; i < maxMenuSlots; i++) {
+          const it = menuWindow.slots[i];
+          if (!it) continue;
+          const txt = normalizeSmallCaps(cleanMinecraftText(parseMinecraftJSON(it.customName || it.displayName || '')));
+          if (txt.includes('kingsmp') || txt.includes('smp')) {
+            smpSlot = i;
+            break;
+          }
+        }
+      }
+
+      console.log(`[MC-Bot] 🎯 Đã mở GUI menu. Đang click slot ${smpSlot} (KingSMP)...`);
       try {
-        this.bot.clickWindow(24, 0, 0);
+        this.bot.clickWindow(smpSlot, 0, 0);
       } catch (e) {
         console.error(`[MC-Bot] Lỗi click menu: ${e.message}`);
       }
@@ -1554,8 +1665,10 @@ class PersistentBot extends EventEmitter {
           return;
         }
         if (zoneAfterClick === 'menu') {
-          console.warn(`[MC-Bot] ⚠️ Sau khi click KingSMP vẫn ở Tọa độ 2. Đang /dn và làm lại...`);
-          this.sendAuthCommand(this.pendingRegisterPrompt ? 'dk' : 'dn', 'Vẫn ở Tọa độ 2 sau khi click menu');
+          console.warn(`[MC-Bot] ⚠️ Sau khi click KingSMP vẫn ở Tọa độ 2. Đang thử lại...`);
+          if (!this.lobbyLoggedIn) {
+            this.sendAuthCommand(this.pendingRegisterPrompt ? 'dk' : 'dn', 'Vẫn ở Tọa độ 2 sau khi click menu');
+          }
           this.startMenuLobbyRoutine({
             delayBeforeStartMs: 2500,
             cycleCount: Math.min(cycleCount + 1, MAX_LOBBY_MENU_CYCLES - 1),
@@ -1565,7 +1678,7 @@ class PersistentBot extends EventEmitter {
         }
         this.scanTablistSkins();
         this.performRtp();
-      }, 6000);
+      }, 6500);
       this.afkTimers.push(delay3);
     };
 
@@ -1582,7 +1695,7 @@ class PersistentBot extends EventEmitter {
       this.handleAuthZoneEntered('startAfkRoutine');
       return;
     }
-    this.startMenuLobbyRoutine({ delayBeforeStartMs: MENU_RETRY_INTERVAL_MS, cycleCount: 0, forceRestart: true });
+    this.startMenuLobbyRoutine({ delayBeforeStartMs: MENU_INITIAL_DELAY_MS, cycleCount: 0, forceRestart: true });
   }
 
   scanTablistSkins() {
@@ -1729,6 +1842,11 @@ class PersistentBot extends EventEmitter {
       }
       
       this.isReady = true;
+      this.consecutiveProxyErrors = 0;
+      this.lastProxyError = '';
+      if (this._activeConnState) {
+        this._activeConnState.reachedReady = true;
+      }
       this.setPhysicsEnabled(false, 'Đã vào cụm KingSMP & hoàn tất /rtp');
       this.scanTablistSkins();
       this.emit('notifyAdmin', `🟢 **Worker [\`${this.credentials.username}\`]** đã READY và rảnh rỗi chờ lệnh.`);
