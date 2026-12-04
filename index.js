@@ -1828,7 +1828,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
   const commandHandler = new CommandHandler(client, queueDispatcher);
   commandHandler.loadCommands();
 
-  // Cấu hình trạng thái hoạt động (Custom Status) và Display Name Styles cho Bot
+  // Cấu hình trạng thái hoạt động (Custom Status) cho Bot
   const BOT_PRESENCE_CONFIG = {
     status: 'online',
     activities: [
@@ -1839,129 +1839,6 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       }
     ]
   };
-
-  const BOT_DISPLAY_NAME_STYLES = {
-    font_id: 8, // 8 bit (Pixelify Sans)
-    effect_id: 2, // Gradient
-    colors: [16096779, 15680580] // #F59E0B -> #EF4444
-  };
-
-  let isGuildDisplayNameStyleSupported = null;
-
-  /**
-   * Gửi PATCH display_name_styles tới endpoint Discord và kiểm tra JSON trả về thực tế.
-   */
-  async function patchDisplayNameStyleEndpoint(url, token) {
-    if (!url || !token) return { ok: false, applied: false, status: 0, returnedStyle: null, rawPreview: 'Thiếu URL hoặc token' };
-    try {
-      const response = await fetch(url, {
-        method: 'PATCH',
-        headers: {
-          Authorization: `Bot ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          display_name_styles: BOT_DISPLAY_NAME_STYLES
-        }),
-        signal: AbortSignal.timeout(8000)
-      });
-
-      const rawText = await response.text().catch(() => '');
-      let data = null;
-      try {
-        data = rawText ? JSON.parse(rawText) : null;
-      } catch (_) {}
-
-      const returnedStyle = data && Object.prototype.hasOwnProperty.call(data, 'display_name_styles')
-        ? data.display_name_styles
-        : (data?.user && Object.prototype.hasOwnProperty.call(data.user, 'display_name_styles') ? data.user.display_name_styles : undefined);
-
-      const applied = Boolean(response.ok && returnedStyle && typeof returnedStyle === 'object' && returnedStyle.font_id);
-      const retryAfterMs = response.status === 429 && data?.retry_after ? Math.ceil(Number(data.retry_after) * 1000) : 0;
-
-      return {
-        ok: response.ok,
-        applied,
-        status: response.status,
-        returnedStyle: returnedStyle === undefined ? null : returnedStyle,
-        retryAfterMs,
-        rawPreview: rawText.slice(0, 260)
-      };
-    } catch (err) {
-      return { ok: false, applied: false, status: 0, returnedStyle: null, retryAfterMs: 0, rawPreview: err.message };
-    }
-  }
-
-  /**
-   * Áp dụng Display Name Styles cho Bot trong một server Discord cụ thể.
-   */
-  async function applyBotDisplayNameStyleForGuild(guildId, token) {
-    if (!guildId || !token) return { ok: false, applied: false, status: 0, returnedStyle: null, rawPreview: 'Thiếu guildId hoặc token' };
-    return patchDisplayNameStyleEndpoint(`https://discord.com/api/v10/guilds/${guildId}/members/@me`, token);
-  }
-
-  /**
-   * Kiểm tra phản hồi thực tế từ Discord API cho display_name_styles; chỉ chạy hàng loạt nếu thực sự được áp dụng.
-   */
-  async function applyBotDisplayNameStyles(discordClient, token, defaultGuildId) {
-    if (!token) return;
-
-    // 1. Kiểm tra endpoint Global (/users/@me)
-    const globalRes = await patchDisplayNameStyleEndpoint('https://discord.com/api/v10/users/@me', token);
-    console.log(
-      `[Discord-Bot] Test PATCH /users/@me -> HTTP ${globalRes.status}, applied=${globalRes.applied}, display_name_styles=${JSON.stringify(globalRes.returnedStyle)}` +
-      (!globalRes.applied ? ` | body=${globalRes.rawPreview}` : '')
-    );
-
-    // 2. Kiểm tra 1 server đầu tiên trước khi chạy hàng loạt
-    const orderedGuildIds = [];
-    if (defaultGuildId) orderedGuildIds.push(defaultGuildId);
-    for (const id of discordClient.guilds.cache.keys()) {
-      if (id !== defaultGuildId) orderedGuildIds.push(id);
-    }
-    if (orderedGuildIds.length === 0) return;
-
-    const firstGuildId = orderedGuildIds[0];
-    const firstRes = await applyBotDisplayNameStyleForGuild(firstGuildId, token);
-    console.log(
-      `[Discord-Bot] Test PATCH /guilds/${firstGuildId}/members/@me -> HTTP ${firstRes.status}, applied=${firstRes.applied}, display_name_styles=${JSON.stringify(firstRes.returnedStyle)}` +
-      (!firstRes.applied ? ` | body=${firstRes.rawPreview}` : '')
-    );
-
-    if (!firstRes.applied) {
-      isGuildDisplayNameStyleSupported = false;
-      console.warn(
-        `[Discord-Bot] Discord đã bỏ qua hoặc từ chối display_name_styles cho Bot (${firstRes.ok ? 'API trả về null/không có trường này' : `HTTP ${firstRes.status}`}). Dừng áp dụng ${orderedGuildIds.length - 1} server còn lại.`
-      );
-      return;
-    }
-
-    isGuildDisplayNameStyleSupported = true;
-    let successCount = 1;
-    let firstFailure = null;
-
-    for (let i = 1; i < orderedGuildIds.length; i += 1) {
-      await new Promise(resolve => setTimeout(resolve, 250));
-      const guildId = orderedGuildIds[i];
-      let result = await applyBotDisplayNameStyleForGuild(guildId, token);
-
-      if (result.status === 429 && result.retryAfterMs > 0) {
-        await new Promise(resolve => setTimeout(resolve, Math.min(result.retryAfterMs + 100, 10000)));
-        result = await applyBotDisplayNameStyleForGuild(guildId, token);
-      }
-
-      if (result.applied) {
-        successCount += 1;
-      } else if (!firstFailure) {
-        firstFailure = { guildId, ...result };
-      }
-    }
-
-    console.log(`[Discord-Bot] Đã áp dụng Display Name Styles (8 bit Gradient) thành công cho ${successCount}/${orderedGuildIds.length} server.`);
-    if (firstFailure) {
-      console.warn(`[Discord-Bot] Server lỗi đầu tiên ${firstFailure.guildId} (HTTP ${firstFailure.status}): ${firstFailure.rawPreview}`);
-    }
-  }
 
   let isHelpersInitialized = false;
   client.on('clientReady', async () => {
@@ -1981,8 +1858,6 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
     if (!isHelpersInitialized) {
       isHelpersInitialized = true;
-      // Áp dụng Display Name Styles cho các server bot đang tham gia (chạy nền, không chặn khởi động)
-      applyBotDisplayNameStyles(client, DISCORD_TOKEN, GUILD_ID).catch(() => {});
       // Khởi tạo hệ thống lưu trữ theo dõi số dư (MongoDB / JSON)
       trackerHelper.initTracker().catch(() => {});
       // Khởi tạo hệ thống lưu trữ skin (MongoDB / JSON)
@@ -2049,14 +1924,8 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
   });
 
   // Tự động đồng bộ khi Bot tham gia hoặc rời server Discord
-  client.on('guildCreate', async (guild) => {
+  client.on('guildCreate', async () => {
     await syncDiscordGuilds(client).catch(e => console.warn('[Index] Lỗi đồng bộ guildCreate:', e.message));
-    if (guild?.id && isGuildDisplayNameStyleSupported !== false && (BOT_ROLE !== 'master' || masterElection.isLeader)) {
-      const res = await applyBotDisplayNameStyleForGuild(guild.id, DISCORD_TOKEN);
-      if (!res.applied) {
-        console.warn(`[Discord-Bot] Không áp dụng được Display Name Styles cho server mới ${guild.id} (HTTP ${res.status}): ${res.rawPreview}`);
-      }
-    }
   });
   client.on('guildDelete', async () => {
     await syncDiscordGuilds(client).catch(e => console.warn('[Index] Lỗi đồng bộ guildDelete:', e.message));
