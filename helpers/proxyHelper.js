@@ -699,7 +699,7 @@ async function createProxySocket({
 /**
  * Kiểm tra Proxy có kết nối thành công tới máy chủ Minecraft đích và đo độ trễ (ms)
  */
-async function testProxyConnection(proxyInput, targetHost = 'sgp.kingmc.vn', targetPort = 25565, timeoutMs = 10000) {
+async function testProxyConnection(proxyInput, targetHost = 'kingmc.vn', targetPort = 25565, timeoutMs = 10000) {
   const parsed = parseProxyString(proxyInput);
   if (!parsed) {
     return { success: false, latency: -1, error: 'Định dạng Proxy không hợp lệ' };

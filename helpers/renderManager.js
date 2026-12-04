@@ -209,7 +209,7 @@ async function createWorkerService(account, options = {}) {
     { key: 'RENDER_ACCOUNT_ID', value: String(account.accountId || '') },
     { key: 'MASTER_URL', value: String(masterUrl || process.env.RENDER_EXTERNAL_URL || process.env.MASTER_URL || '') },
     { key: 'WORKER_SECRET', value: String(workerSecret || process.env.WORKER_SECRET || '') },
-    { key: 'MC_SERVER_HOSTS', value: String(mcServerHosts || process.env.MC_SERVER_HOSTS || 'sgp.kingmc.vn,kingmc.vn') },
+    { key: 'MC_SERVER_HOSTS', value: String(mcServerHosts || process.env.WORKER_MC_SERVER_HOSTS || 'kingmc.vn') },
     { key: 'MC_SERVER_PORT', value: String(mcServerPort || process.env.MC_SERVER_PORT || '25565') },
     { key: 'PUPPETEER_SKIP_DOWNLOAD', value: 'true' },
     { key: 'NODE_ENV', value: 'production' }
@@ -395,7 +395,7 @@ async function rotateSingleAccount(targetAccount, {
     region: newRegion,
     masterUrl,
     workerSecret: process.env.WORKER_SECRET,
-    mcServerHosts: process.env.MC_SERVER_HOSTS,
+    mcServerHosts: process.env.WORKER_MC_SERVER_HOSTS || 'kingmc.vn',
     mcServerPort: process.env.MC_SERVER_PORT
   });
 

@@ -361,6 +361,30 @@ async function testSatelliteAndBotSync() {
   assert.strictEqual(dummyBot.setProxy(null, { reconnect: false }), true, 'Chuyển về Direct phải báo đổi');
   assert.strictEqual(dummyBot.getProxyInfo().enabled, false);
 
+  // Kiểm tra setProxy(reconnect=true) khi chưa attach socket không làm rò rỉ fastReconnectOnce
+  assert.strictEqual(dummyBot.setProxy(assignedProxy, { reconnect: true }), true);
+  assert.strictEqual(dummyBot.fastReconnectOnce, false, 'Không được rò rỉ fastReconnectOnce khi chưa có socket attach');
+  if (dummyBot.reconnectTimeout) {
+    clearTimeout(dummyBot.reconnectTimeout);
+    dummyBot.reconnectTimeout = null;
+  }
+
+  // Kiểm tra Standby Master không được phép ép đồng bộ Proxy qua Satellite Poll hay syncAllWorkersProxy
+  qd.setLeadershipCheck(() => false);
+  const standbySync = await qd.syncAllWorkersProxy('Standby test');
+  assert.strictEqual(standbySync.skippedStandby, true, 'Standby Master phải bỏ qua syncAllWorkersProxy');
+  const standbyPoll = await qd.handleSatellitePoll({
+    workerId: 'wisp_standby_test',
+    name: 'Wispbyte-Standby',
+    username: 'BotTest2',
+    online: true,
+    ready: true,
+    busy: false,
+    proxy: { enabled: false }
+  }, 50);
+  assert.notStrictEqual(standbyPoll.command, 'update_proxy', 'Standby Master không được tự gửi update_proxy');
+  qd.setLeadershipCheck(null);
+
   console.log('✅ [4/5] Satellite Long-Poll Sync & PersistentBot.setProxy tests passed');
 }
 

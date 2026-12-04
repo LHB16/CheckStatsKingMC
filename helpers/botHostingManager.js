@@ -88,7 +88,7 @@ async function createWorkerDeployment(account, options = {}) {
 
   const masterUrl = options.masterUrl || process.env.RENDER_EXTERNAL_URL || process.env.MASTER_URL || '';
   const workerSecret = options.workerSecret || process.env.WORKER_SECRET || '';
-  const mcServerHosts = options.mcServerHosts || process.env.MC_SERVER_HOSTS || 'sgp.kingmc.vn,kingmc.vn';
+  const mcServerHosts = options.mcServerHosts || process.env.WORKER_MC_SERVER_HOSTS || 'kingmc.vn';
   const mcServerPort = options.mcServerPort || process.env.MC_SERVER_PORT || '25565';
 
   const payload = {

@@ -114,7 +114,7 @@ async function getEffectiveMasterUrl() {
   }
 
   cachedLeaderMasterUrl = fallbackReachable || candidates[0];
-  lastMasterProbeTime = now;
+  lastMasterProbeTime = fallbackReachable ? (now - 20000) : 0; // Cache ngắn hơn nếu chưa xác nhận được isLeader
   return cachedLeaderMasterUrl;
 }
 
@@ -159,7 +159,7 @@ const MC_AUTH_TYPE = process.env.MC_AUTH_TYPE || 'offline';
 const MC_SERVER_PORT = parseInt(process.env.MC_SERVER_PORT) || 25565;
 const BOT_CHECK_TIMEOUT = parseInt(process.env.BOT_CHECK_TIMEOUT) || 15000;
 
-const MC_SERVER_HOSTS = (process.env.MC_SERVER_HOSTS || 'sgp.kingmc.vn,kingmc.vn')
+const MC_SERVER_HOSTS = (process.env.MC_SERVER_HOSTS || 'kingmc.vn')
   .split(',')
   .map(h => h.trim())
   .filter(h => h.length > 0);
@@ -336,18 +336,23 @@ const envFallbackProxies = parseProxyList(
 ).valid;
 let envFallbackProxyIndex = 0;
 
-function applyMasterProxyConfig(proxyConfig, reason = '') {
+function applyMasterProxyConfig(proxyConfig, reason = '', options = {}) {
   if (!localMcBot || !proxyConfig) return false;
+  // Nếu bot chưa từng gọi connect() lần đầu -> chỉ gắn proxyConfig mà không trigger reconnect kép
+  const shouldReconnect = options.reconnect !== undefined
+    ? (Boolean(options.reconnect) && localMcBot.connectSeq > 0)
+    : (localMcBot.connectSeq > 0);
+
   if (proxyConfig.managed) {
     isProxyManagedByMaster = true;
     return localMcBot.setProxy(proxyConfig.proxy || null, {
-      reconnect: true,
+      reconnect: shouldReconnect,
       reason: reason || `Chế độ ${String(proxyConfig.mode || 'off').toUpperCase()} từ Master`
     });
   }
   if (!isProxyManagedByMaster && proxyConfig.proxy) {
     return localMcBot.setProxy(proxyConfig.proxy, {
-      reconnect: true,
+      reconnect: shouldReconnect,
       reason: reason || 'Đồng bộ Proxy từ Master'
     });
   }
@@ -443,30 +448,51 @@ async function reportProxyIssueAndRotate(type, reason) {
   return { rotated: false };
 }
 
-async function pullInitialProxyFromMaster() {
-  if (BOT_ROLE !== 'worker' || SATELLITE_MODE || !localMcBot) return;
-  try {
-    const masterUrl = await getEffectiveMasterUrl();
-    if (!masterUrl || !masterUrl.startsWith('http')) return;
-    const workerUrl = process.env.RENDER_EXTERNAL_URL || process.env.WORKER_URL || '';
-    const workerId = process.env.WORKER_ID || '';
-    const q = new URL('/api/worker/proxy-config', masterUrl);
-    if (workerUrl) q.searchParams.set('workerUrl', workerUrl);
-    if (workerId) q.searchParams.set('workerId', workerId);
-    const res = await fetch(q.href, {
-      method: 'GET',
-      headers: { 'x-worker-secret': WORKER_SECRET || '' },
-      signal: AbortSignal.timeout(6000)
-    });
-    if (res.ok) {
-      const data = await res.json().catch(() => ({}));
-      if (data && data.proxyConfig) {
-        applyMasterProxyConfig(data.proxyConfig, 'Đồng bộ Proxy ban đầu từ Master');
+async function pullInitialProxyFromMaster({ reconnect = false, maxAttempts = 2 } = {}) {
+  if (BOT_ROLE !== 'worker' || !localMcBot) return false;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const masterUrl = await getEffectiveMasterUrl();
+      if (!masterUrl || !masterUrl.startsWith('http')) {
+        if (attempt < maxAttempts) {
+          await new Promise(r => setTimeout(r, 1500));
+          continue;
+        }
+        return false;
+      }
+      const workerUrl = process.env.RENDER_EXTERNAL_URL || process.env.WORKER_URL || '';
+      const workerId = SATELLITE_MODE
+        ? `sat_${SATELLITE_WORKER_ID}`
+        : (process.env.WORKER_ID || '');
+      const q = new URL('/api/worker/proxy-config', masterUrl);
+      if (workerUrl) q.searchParams.set('workerUrl', workerUrl);
+      if (workerId) q.searchParams.set('workerId', workerId);
+      if (SATELLITE_MODE && SATELLITE_WORKER_NAME) {
+        q.searchParams.set('workerName', SATELLITE_WORKER_NAME);
+        q.searchParams.set('workerType', 'satellite');
+      }
+      const res = await fetch(q.href, {
+        method: 'GET',
+        headers: { 'x-worker-secret': WORKER_SECRET || '' },
+        signal: AbortSignal.timeout(6000)
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (data && data.proxyConfig) {
+          applyMasterProxyConfig(data.proxyConfig, 'Đồng bộ Proxy ban đầu từ Master', { reconnect });
+          return true;
+        }
+      }
+    } catch (err) {
+      if (attempt >= maxAttempts) {
+        console.warn(`[Worker] ⚠️ Không thể đồng bộ Proxy ban đầu từ Master: ${err.message}`);
       }
     }
-  } catch (err) {
-    console.warn(`[Worker] ⚠️ Không thể đồng bộ Proxy ban đầu từ Master: ${err.message}`);
+    if (attempt < maxAttempts) {
+      await new Promise(r => setTimeout(r, 1500));
+    }
   }
+  return false;
 }
 
 if (BOT_ROLE === 'worker' || BOT_ROLE === 'standalone') {
@@ -616,8 +642,17 @@ if (BOT_ROLE === 'worker' || BOT_ROLE === 'standalone') {
     }
   });
 
-  localMcBot.connect();
-  pullInitialProxyFromMaster().catch(() => {});
+  if (BOT_ROLE === 'worker') {
+    (async () => {
+      console.log('[Worker] 🌐 Đang đồng bộ cấu hình Proxy từ Master trước khi kết nối Minecraft...');
+      await pullInitialProxyFromMaster({ reconnect: false, maxAttempts: 2 }).catch(() => {});
+      if (localMcBot && localMcBot.connectSeq === 0) {
+        localMcBot.connect();
+      }
+    })();
+  } else {
+    localMcBot.connect();
+  }
 }
 
 /**
@@ -776,6 +811,9 @@ async function startSatelliteClientLoop() {
 let queueDispatcher = null;
 if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
   queueDispatcher = new QueueDispatcher();
+  if (BOT_ROLE === 'master' && masterElection) {
+    queueDispatcher.setLeadershipCheck(() => Boolean(masterElection.isLeader));
+  }
   if (localMcBot) {
     queueDispatcher.setLocalBot(localMcBot);
   }
@@ -1024,13 +1062,18 @@ const server = http.createServer(async (req, res) => {
       return res.end(JSON.stringify({ success: false, error: 'Node này không quản lý Proxy' }));
     }
 
+    if (BOT_ROLE === 'master' && !masterElection.isLeader) {
+      await proxyManager.reloadFromDb().catch(() => {});
+    }
     const qUrl = url.searchParams.get('workerUrl') || '';
     const qId = url.searchParams.get('workerId') || '';
+    const qName = url.searchParams.get('workerName') || '';
+    const qType = url.searchParams.get('workerType') || '';
     const target = await queueDispatcher.resolveWorkerTarget(qId || qUrl);
     const workerKey = target ? target.workerKey : (qId || qUrl || 'remote_unknown');
     const proxyConfig = proxyManager.getProxyForWorker(workerKey, {
-      name: target?.name || qUrl || workerKey,
-      type: target?.type || 'remote'
+      name: target?.name || qName || qUrl || workerKey,
+      type: target?.type || qType || 'remote'
     });
 
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -2271,7 +2314,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
              const deployRes = await botHostingManager.createWorkerDeployment(targetAcc, {
                masterUrl: effectiveMasterUrl,
                workerSecret: WORKER_SECRET,
-               mcServerHosts: MC_SERVER_HOSTS.join(','),
+               mcServerHosts: process.env.WORKER_MC_SERVER_HOSTS || 'kingmc.vn',
                mcServerPort: MC_SERVER_PORT
              });
              const dId = deployRes.id || deployRes._id || deployRes.deploymentId || 'N/A';

@@ -430,6 +430,8 @@ class PersistentBot extends EventEmitter {
     // Trạng thái AFK và Ready Check
     this.afkRoutineRunning = false;
     this.afkTimers = [];
+    this.authFallbackTimer = null;
+    this.lobbyLoggedIn = false;
     this.menuRoutineSeq = 0;
     this.pendingRegisterPrompt = false;
     this.lastAuthTime = 0;
@@ -513,25 +515,29 @@ class PersistentBot extends EventEmitter {
     console.log(`[MC-Bot] 🌐 Chuyển đổi Proxy: [${oldLabel}] ➔ [${newLabel}]${reason ? ` (${reason})` : ''}`);
 
     if (reconnect) {
-      this.fastReconnectOnce = true;
-      this.suppressNextDisconnectAlert = true;
       this.connectSeq++;
 
       if (this.bot && this.hasSocketAttached) {
+        this.fastReconnectOnce = true;
+        this.suppressNextDisconnectAlert = true;
         try {
           this.bot.end('Proxy configuration updated');
         } catch (e) {
+          this.fastReconnectOnce = false;
+          this.suppressNextDisconnectAlert = false;
           this.bot = null;
-          this.scheduleReconnect(1200);
+          this.scheduleReconnect(1200, true);
         }
       } else {
+        this.fastReconnectOnce = false;
+        this.suppressNextDisconnectAlert = false;
         if (this.bot) {
           try { this.bot.end('Proxy configuration updated'); } catch (e) {}
           this.bot = null;
         }
         this.isBotOnline = false;
         this.isReady = false;
-        this.scheduleReconnect(1200);
+        this.scheduleReconnect(1200, true);
       }
     }
 
@@ -633,7 +639,13 @@ class PersistentBot extends EventEmitter {
   }
 
   connect() {
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
     this.clearAllTimers();
+    this.fastReconnectOnce = false;
+    this.suppressNextDisconnectAlert = false;
     this.isBotOnline = false;
     this.isReady = false;
     this.isIpLimited = false;
@@ -641,6 +653,7 @@ class PersistentBot extends EventEmitter {
     this.antiSpamDelayMs = 0;
     this.hasSocketAttached = false;
     this.pendingRegisterPrompt = false;
+    this.lobbyLoggedIn = false;
     this.lastAuthTime = 0;
     this.lastAuthMode = '';
     this.lastLobbyRoutineAt = 0;
@@ -1057,6 +1070,11 @@ class PersistentBot extends EventEmitter {
         lowerMsg.includes('ban da dang nhap');
       if (isLobbyLoginSuccess && !this.isReady) {
         this.pendingRegisterPrompt = false;
+        this.lobbyLoggedIn = true;
+        if (this.authFallbackTimer) {
+          clearTimeout(this.authFallbackTimer);
+          this.authFallbackTimer = null;
+        }
         const zone = this.getLobbyZone();
         if (zone === 'menu') {
           if (!this.afkRoutineRunning) {
@@ -1371,6 +1389,10 @@ class PersistentBot extends EventEmitter {
   clearAllTimers() {
     this.afkRoutineRunning = false;
     this.menuRoutineSeq++;
+    if (this.authFallbackTimer) {
+      clearTimeout(this.authFallbackTimer);
+      this.authFallbackTimer = null;
+    }
     for (const t of this.afkTimers) {
       clearTimeout(t);
     }
@@ -1393,6 +1415,7 @@ class PersistentBot extends EventEmitter {
   resetToLobbyState(reason = '') {
     this.setPhysicsEnabled(true, reason || 'Đang ở khu vực Lobby');
     this.isReady = false;
+    this.lobbyLoggedIn = false;
     this.clearAllTimers();
     if (this.statsPromiseReject) {
       this.statsPromiseReject(new Error('Bot bị chuyển về lobby (yêu cầu đăng nhập lại).'));
@@ -1424,13 +1447,18 @@ class PersistentBot extends EventEmitter {
     if (!this.bot || !this.isBotOnline) return;
     console.log(`[MC-Bot] 📍 Đang ở Tọa độ 1 (${this.formatCurrentPos()}) [${source}]. Chờ xác thực /dn hoặc /dk...`);
 
-    const authFallbackTimer = setTimeout(() => {
-      if (!this.bot || !this.isBotOnline || this.isReady) return;
+    if (this.authFallbackTimer) {
+      clearTimeout(this.authFallbackTimer);
+      this.authFallbackTimer = null;
+    }
+    this.authFallbackTimer = setTimeout(() => {
+      this.authFallbackTimer = null;
+      if (!this.bot || !this.isBotOnline || this.isReady || this.lobbyLoggedIn) return;
       if (this.getLobbyZone() !== 'auth') return;
       const mode = this.pendingRegisterPrompt ? 'dk' : 'dn';
       this.sendAuthCommand(mode, 'Chủ động xác thực tại Tọa độ 1');
     }, 1500);
-    this.afkTimers.push(authFallbackTimer);
+    this.afkTimers.push(this.authFallbackTimer);
   }
 
   startMenuLobbyRoutine({ delayBeforeStartMs = MENU_RETRY_INTERVAL_MS, cycleCount = 0, forceRestart = false } = {}) {

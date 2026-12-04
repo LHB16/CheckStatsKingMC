@@ -286,7 +286,8 @@ class ProxyManager {
           mode: VALID_MODES.has(savedSettings.mode) ? savedSettings.mode : 'off',
           pinnedAssignments: (savedSettings.pinnedAssignments && typeof savedSettings.pinnedAssignments === 'object')
             ? { ...savedSettings.pinnedAssignments }
-            : {}
+            : {},
+          managed: savedSettings.managed !== undefined ? Boolean(savedSettings.managed) : true
         };
       }
     } catch (e) {
@@ -595,7 +596,7 @@ class ProxyManager {
       throw new Error('Không tìm thấy Proxy để kiểm tra.');
     }
 
-    const mcHost = targetHost || (process.env.MC_SERVER_HOSTS || 'sgp.kingmc.vn').split(',')[0].trim() || 'sgp.kingmc.vn';
+    const mcHost = targetHost || (process.env.MC_SERVER_HOSTS || 'kingmc.vn').split(',')[0].trim() || 'kingmc.vn';
     const mcPort = parseInt(targetPort || process.env.MC_SERVER_PORT, 10) || 25565;
     const prevStatus = target.status || 'unknown';
 

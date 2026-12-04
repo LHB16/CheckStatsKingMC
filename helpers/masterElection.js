@@ -6,6 +6,7 @@
 
 const { getSystemConfigModel, setSystemConfig, isMongoAvailable } = require('./mongoHelper');
 const renderManager = require('./renderManager');
+const proxyManager = require('./proxyManager');
 
 const CONFIG_KEY_LEADER = 'master_leader';
 const HEARTBEAT_INTERVAL_MS = 15000; // Gửi nhịp tim mỗi 15 giây
@@ -212,6 +213,19 @@ class MasterElection {
         });
       }
 
+      // Nạp lại kho & cấu hình Proxy mới nhất từ MongoDB trước khi kích hoạt HealthCheck / đồng bộ Worker
+      await proxyManager.reloadFromDb().catch(err => {
+        console.warn('[MasterElection] Không thể reload ProxyManager từ MongoDB:', err.message);
+      });
+      if (this.queueDispatcher) {
+        if (typeof this.queueDispatcher.startHealthMonitor === 'function') {
+          this.queueDispatcher.startHealthMonitor();
+        }
+        if (typeof this.queueDispatcher.syncAllWorkersProxy === 'function') {
+          this.queueDispatcher.syncAllWorkersProxy('Active Leader đồng bộ Proxy').catch(() => {});
+        }
+      }
+
       // Khởi động Discord Bot (nếu chưa đăng nhập)
       const isClientConnected = this.discordClient && (this.discordClient.isReady() || !!this.discordClient.readyAt);
       if (this.discordClient && !isClientConnected) {
@@ -260,6 +274,11 @@ class MasterElection {
     if (!this.isLeader) return;
     this.isLeader = false;
     console.log(`[MasterElection] 🛡️ [${this.instanceName}] chuyển về trạng thái STANDBY. Lý do: ${reason}`);
+
+    // Dừng HealthCheck đồng bộ Proxy của QueueDispatcher để Standby không can thiệp Worker
+    if (this.queueDispatcher && typeof this.queueDispatcher.stopHealthMonitor === 'function') {
+      this.queueDispatcher.stopHealthMonitor();
+    }
 
     // Dừng Tracker Scheduler
     if (global.trackerSchedulerInstance && global.trackerSchedulerInstance.timer) {

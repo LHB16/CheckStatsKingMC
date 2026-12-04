@@ -45,6 +45,18 @@ class QueueDispatcher {
 
     // Khởi chạy vòng lặp kiểm tra sức khỏe Worker định kỳ
     this.healthMonitorTimer = null;
+    this.isLeaderCheck = null;
+  }
+
+  setLeadershipCheck(checkFn) {
+    this.isLeaderCheck = typeof checkFn === 'function' ? checkFn : null;
+  }
+
+  isActiveCoordinator() {
+    if (typeof this.isLeaderCheck === 'function') {
+      return Boolean(this.isLeaderCheck());
+    }
+    return true;
   }
 
   setLocalBot(bot) {
@@ -105,8 +117,12 @@ class QueueDispatcher {
     } finally {
       this.isInitialized = true;
       await proxyManager.init().catch(err => console.warn('[QueueDispatcher] Lỗi khởi tạo ProxyManager:', err.message));
-      this.syncAllWorkersProxy('Khởi động hệ thống').catch(() => {});
-      this.startHealthMonitor();
+      if (this.isActiveCoordinator()) {
+        this.syncAllWorkersProxy('Khởi động hệ thống').catch(() => {});
+        this.startHealthMonitor();
+      } else {
+        console.log('[QueueDispatcher] 🛡️ Master đang ở chế độ STANDBY, tạm hoãn HealthCheck & đồng bộ Proxy cho tới khi trở thành Leader.');
+      }
     }
   }
 
@@ -114,6 +130,7 @@ class QueueDispatcher {
    * Khởi động tiến trình kiểm tra ping và sức khỏe Worker định kỳ (30s)
    */
   startHealthMonitor() {
+    if (!this.isActiveCoordinator()) return;
     if (this.healthMonitorTimer) return;
 
     // Ping kiểm tra ngay lần đầu
@@ -125,10 +142,18 @@ class QueueDispatcher {
     }, 30000);
   }
 
+  stopHealthMonitor() {
+    if (this.healthMonitorTimer) {
+      clearInterval(this.healthMonitorTimer);
+      this.healthMonitorTimer = null;
+    }
+  }
+
   /**
    * Cập nhật trạng thái và độ trễ của tất cả Worker
    */
   async refreshAllWorkersHealth() {
+    if (!this.isActiveCoordinator()) return;
     const workers = await this.getAllWorkers();
     for (const w of workers) {
       if (!w.isActive) continue;
@@ -325,12 +350,14 @@ class QueueDispatcher {
         }
         botUsername = health.username || '';
 
-        // Lưu thông tin proxy mà Remote Worker báo cáo về và tự đồng bộ nếu bị lệch cấu hình từ Master
+        // Lưu thông tin proxy mà Remote Worker báo cáo về và tự đồng bộ nếu bị lệch cấu hình từ Master (chỉ Active Leader)
         const workerKey = String(worker._id);
         this.remoteWorkerReportedProxy.set(workerKey, health.proxy || null);
-        const expectedCfg = proxyManager.getProxyForWorker(workerKey, { name: worker.name || worker.url, type: 'remote' });
-        if (expectedCfg.managed && this.isReportedProxyOutOfSync(health.proxy, expectedCfg.proxy)) {
-          this.pushProxyToRemoteWorker(worker, expectedCfg, 'Tự đồng bộ Proxy qua HealthCheck').catch(() => {});
+        if (this.isActiveCoordinator()) {
+          const expectedCfg = proxyManager.getProxyForWorker(workerKey, { name: worker.name || worker.url, type: 'remote' });
+          if (expectedCfg.managed && this.isReportedProxyOutOfSync(health.proxy, expectedCfg.proxy)) {
+            this.pushProxyToRemoteWorker(worker, expectedCfg, 'Tự đồng bộ Proxy qua HealthCheck').catch(() => {});
+          }
         }
       } else {
         lastError = 'Không phản hồi đúng cấu trúc /health';
@@ -907,8 +934,8 @@ class QueueDispatcher {
       });
     }
 
-    // 1b. Tự phát hiện Satellite đang chạy sai Proxy so với phân phối của Master -> trả lệnh update_proxy ngay
-    if (proxyConfig.managed && this.isReportedProxyOutOfSync(payload.proxy, proxyConfig.proxy)) {
+    // 1b. Tự phát hiện Satellite đang chạy sai Proxy so với phân phối của Master -> trả lệnh update_proxy ngay (chỉ Active Leader)
+    if (this.isActiveCoordinator() && proxyConfig.managed && this.isReportedProxyOutOfSync(payload.proxy, proxyConfig.proxy)) {
       return Promise.resolve({
         success: true,
         command: 'update_proxy',
@@ -1439,6 +1466,9 @@ class QueueDispatcher {
    * Đồng bộ cấu hình Proxy tới toàn bộ Workers đang hoạt động (Local + Remote + Satellite)
    */
   async syncAllWorkersProxy(reason = 'Đồng bộ cấu hình Proxy') {
+    if (!this.isActiveCoordinator()) {
+      return { total: 0, syncedCount: 0, failedCount: 0, skippedStandby: true, details: [] };
+    }
     const targets = [];
 
     if (this.localBot) {
@@ -1482,6 +1512,9 @@ class QueueDispatcher {
    * Phân phối lại đều toàn bộ Proxy trong Pool cho tất cả Workers đang hoạt động rồi đồng bộ ngay
    */
   async rebalanceAllWorkersProxy(reason = 'Phân phối lại Proxy') {
+    if (!this.isActiveCoordinator()) {
+      return { total: 0, syncedCount: 0, failedCount: 0, skippedStandby: true, details: [] };
+    }
     const activeWorkers = [];
 
     if (this.localBot) {
