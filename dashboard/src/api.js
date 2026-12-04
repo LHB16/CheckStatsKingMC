@@ -70,11 +70,13 @@ export const api = {
   pingWorker: (id) => apiFetch(`/api/workers/${encodeURIComponent(id)}/ping`, {
     method: 'POST'
   }),
-  restartWorker: (id) => apiFetch(`/api/workers/${encodeURIComponent(id)}/restart`, {
-    method: 'POST'
+  restartWorker: (id, changeName = false) => apiFetch(`/api/workers/${encodeURIComponent(id)}/restart`, {
+    method: 'POST',
+    body: JSON.stringify({ changeName: Boolean(changeName) })
   }),
-  restartAllWorkers: () => apiFetch('/api/workers-restart-all', {
-    method: 'POST'
+  restartAllWorkers: (changeName = false) => apiFetch('/api/workers-restart-all', {
+    method: 'POST',
+    body: JSON.stringify({ changeName: Boolean(changeName) })
   }),
 
   // Trackers

@@ -16,10 +16,12 @@ import {
   Zap
 } from 'lucide-react';
 import { api } from '../api';
+import RestartModal from '../components/RestartModal';
 
 export default function OverviewPage({ overviewData, onRefresh, onNavigate }) {
   const [actionLoading, setActionLoading] = useState(false);
   const [actionMessage, setActionMessage] = useState(null);
+  const [showRestartModal, setShowRestartModal] = useState(false);
 
   const stats = overviewData || {};
   const workers = stats.workers || {};
@@ -41,17 +43,23 @@ export default function OverviewPage({ overviewData, onRefresh, onNavigate }) {
     }
   };
 
-  const handleRestartAll = async () => {
-    if (!window.confirm('Bạn có chắc chắn muốn gửi lệnh khởi động lại (restart) tới TOÀN BỘ các Worker bot không?')) {
-      return;
-    }
+  const handleConfirmRestartAll = async (changeName) => {
     setActionLoading(true);
     setActionMessage(null);
     try {
-      await api.restartAllWorkers();
-      setActionMessage({ type: 'success', text: 'Đã gửi yêu cầu restart tới toàn bộ Worker.' });
+      const res = await api.restartAllWorkers(changeName);
+      const count = Array.isArray(res.data) ? res.data.filter(r => r.success).length : 0;
+      const total = Array.isArray(res.data) ? res.data.length : 0;
+      setShowRestartModal(false);
+      setActionMessage({
+        type: 'success',
+        text: changeName
+          ? `Đã gửi lệnh đổi tên + mật khẩu mới và restart tới ${count}/${total} Worker.`
+          : `Đã gửi yêu cầu restart (giữ nguyên tên) tới ${count}/${total} Worker.`
+      });
       onRefresh();
     } catch (err) {
+      setShowRestartModal(false);
       setActionMessage({ type: 'error', text: err.message });
     } finally {
       setActionLoading(false);
@@ -218,7 +226,7 @@ export default function OverviewPage({ overviewData, onRefresh, onNavigate }) {
             </button>
 
             <button
-              onClick={handleRestartAll}
+              onClick={() => setShowRestartModal(true)}
               disabled={actionLoading}
               className="p-4 rounded-xl bg-slate-950/60 hover:bg-slate-800/80 border border-slate-800 hover:border-slate-700 text-left transition-all group cursor-pointer disabled:opacity-50"
             >
@@ -229,7 +237,7 @@ export default function OverviewPage({ overviewData, onRefresh, onNavigate }) {
                 <RotateCcw className="w-4 h-4 text-slate-500 group-hover:text-amber-400 transition-colors" strokeWidth={1.75} />
               </div>
               <p className="text-xs text-slate-400">
-                Gửi tín hiệu đổi tên ngẫu nhiên và đăng nhập lại cho toàn bộ Minecraft Bot trên các Worker.
+                Khởi động lại toàn bộ Minecraft Bot với tùy chọn giữ nguyên tên cũ hoặc đổi tài khoản ngẫu nhiên mới.
               </p>
             </button>
           </div>
@@ -279,6 +287,14 @@ export default function OverviewPage({ overviewData, onRefresh, onNavigate }) {
           </div>
         </div>
       </div>
+
+      <RestartModal
+        isOpen={showRestartModal}
+        onClose={() => setShowRestartModal(false)}
+        isAll={true}
+        loading={actionLoading}
+        onConfirm={handleConfirmRestartAll}
+      />
     </div>
   );
 }

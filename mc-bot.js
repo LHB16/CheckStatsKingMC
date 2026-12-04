@@ -539,6 +539,87 @@ class PersistentBot extends EventEmitter {
   }
 
   /**
+   * Tạo mới cặp username + password ngẫu nhiên và phát sự kiện đồng bộ lưu trữ
+   */
+  regenerateCredentials(length = 10) {
+    const previousUsername = this.credentials?.username || '';
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    const randomStr = (len) => {
+      let out = '';
+      for (let i = 0; i < len; i++) {
+        out += chars.charAt(Math.floor(Math.random() * chars.length));
+      }
+      return out;
+    };
+
+    const newUsername = randomStr(length);
+    const newPassword = randomStr(length);
+    this.credentials = {
+      ...(this.credentials || {}),
+      username: newUsername,
+      password: newPassword
+    };
+
+    this.emit('credentialsUpdated', {
+      previousUsername,
+      username: newUsername,
+      password: newPassword
+    });
+
+    return {
+      previousUsername,
+      username: newUsername,
+      password: newPassword
+    };
+  }
+
+  /**
+   * Khởi động lại kết nối Minecraft Bot (tùy chọn giữ nguyên hoặc đổi tên + mật khẩu ngẫu nhiên mới)
+   */
+  restart({ changeName = false, reason = 'Manual restart' } = {}) {
+    const isRename = Boolean(changeName);
+    const previousUsername = this.credentials?.username || '';
+    let currentUsername = previousUsername;
+
+    if (isRename) {
+      const credResult = this.regenerateCredentials(10);
+      currentUsername = credResult.username;
+    } else {
+      this.emit('credentialsSyncRequested', { username: currentUsername });
+    }
+
+    this.isIpLimited = false;
+    this.isMaintenanceKick = false;
+    this.antiSpamDelayMs = 0;
+    this.connectSeq++;
+
+    if (this.bot && this.hasSocketAttached) {
+      try {
+        this.bot.end(reason);
+      } catch (e) {
+        this.bot = null;
+        this.isBotOnline = false;
+        this.isReady = false;
+        this.scheduleReconnect(isRename ? 2000 : 5000, true);
+      }
+    } else {
+      if (this.bot) {
+        try { this.bot.end(reason); } catch (e) {}
+        this.bot = null;
+      }
+      this.isBotOnline = false;
+      this.isReady = false;
+      this.scheduleReconnect(isRename ? 2000 : 5000, true);
+    }
+
+    return {
+      changeName: isRename,
+      previousUsername,
+      username: currentUsername
+    };
+  }
+
+  /**
    * Bật hoặc tắt mô phỏng vật lý của Mineflayer (50ms tick loop)
    * Giúp tiết kiệm CPU tối đa khi bot đứng AFK bên ngoài sảnh (KingSMP)
    */

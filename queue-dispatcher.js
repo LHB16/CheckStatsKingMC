@@ -918,11 +918,14 @@ class QueueDispatcher {
 
     // 1c. Nếu có lệnh hệ thống đang chờ (VD: restart từ Admin/Dashboard)
     if (updatedSat.pendingCommand) {
-      const cmd = updatedSat.pendingCommand;
+      const pending = updatedSat.pendingCommand;
       delete updatedSat.pendingCommand;
+      const cmdPayload = typeof pending === 'string'
+        ? { command: pending }
+        : { ...pending };
       return Promise.resolve({
         success: true,
-        command: cmd,
+        ...cmdPayload,
         proxyConfig
       });
     }
@@ -1051,13 +1054,16 @@ class QueueDispatcher {
 
   /**
    * Gửi lệnh restart tới 1 Satellite Worker
+   * @param {string} workerId
+   * @param {{ changeName?: boolean }} [options]
    */
-  restartSatelliteWorker(workerId) {
+  restartSatelliteWorker(workerId, options = {}) {
+    const changeName = Boolean(options && options.changeName);
     const cleanId = String(workerId).replace(/^sat_/, '');
     const sat = this.satelliteWorkers.get(cleanId) || this.satelliteWorkers.get(workerId);
     if (!sat) throw new Error('Không tìm thấy Satellite Worker.');
 
-    sat.pendingCommand = 'restart';
+    const previousUsername = sat.username || 'N/A';
 
     // Nếu đang có Long-Poll mở -> đánh thức ngay để nhận lệnh restart
     const waiter = this.satellitePollWaiters.get(sat.workerId);
@@ -1067,34 +1073,44 @@ class QueueDispatcher {
       delete sat.pendingCommand;
       waiter.resolve({
         success: true,
-        command: 'restart'
+        command: 'restart',
+        changeName
       });
+    } else {
+      sat.pendingCommand = { command: 'restart', changeName };
     }
 
     return {
       success: true,
-      message: 'Đã xếp lệnh restart cho Satellite Worker (giữ nguyên tài khoản cũ)',
-      username: sat.username || 'Giữ nguyên acc cũ'
+      changeName,
+      previousUsername,
+      username: changeName ? 'Đang tạo tên mới...' : previousUsername,
+      message: changeName
+        ? 'Đã xếp lệnh đổi tên + mật khẩu mới và restart cho Satellite Worker'
+        : 'Đã xếp lệnh restart cho Satellite Worker (giữ nguyên tài khoản cũ)'
     };
   }
 
   // Gửi lệnh restart tới 1 Remote Worker qua API /api/restart
-  restartRemoteWorker(baseUrl, secretOverride = null) {
+  restartRemoteWorker(baseUrl, secretOverride = null, options = {}) {
+    const changeName = Boolean(options && options.changeName);
     return new Promise((resolve, reject) => {
       try {
         const url = new URL('/api/restart', baseUrl);
         const transport = url.protocol === 'https:' ? https : http;
+        const postData = JSON.stringify({ changeName });
 
-        const options = {
+        const optionsReq = {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(postData),
             'x-worker-secret': secretOverride || this.workerSecret
           },
           timeout: 6000
         };
 
-        const req = transport.request(url.href, options, (res) => {
+        const req = transport.request(url.href, optionsReq, (res) => {
           let rawData = '';
           res.on('data', chunk => rawData += chunk);
           res.on('end', () => {
@@ -1117,6 +1133,7 @@ class QueueDispatcher {
           reject(new Error(`Worker ${baseUrl} bị Timeout!`));
         });
 
+        req.write(postData);
         req.end();
       } catch (err) {
         reject(new Error(`Không thể gửi yêu cầu restart tới ${baseUrl}: ${err.message}`));
@@ -1124,27 +1141,32 @@ class QueueDispatcher {
     });
   }
 
-  // Restart 1 worker theo ID (giữ nguyên tài khoản & mật khẩu cũ để tránh bị khóa 100 acc/IP)
-  async restartWorkerById(id) {
+  // Restart 1 worker theo ID (tùy chọn giữ nguyên tài khoản cũ hoặc đổi tên + mật khẩu mới)
+  async restartWorkerById(id, options = {}) {
+    const changeName = Boolean(options && options.changeName);
+
     if (id === 'local' && this.localBot) {
-      const currentName = this.localBot.credentials?.username || 'LocalBot';
-      if (this.localBot.bot) {
-        this.localBot.bot.end('Restart request from Master Dashboard');
-      } else {
-        this.localBot.scheduleReconnect();
-      }
-      return { success: true, username: currentName };
+      const restartRes = this.localBot.restart({
+        changeName,
+        reason: changeName ? 'Rename & restart request from Master' : 'Restart request from Master Dashboard'
+      });
+      return {
+        success: true,
+        changeName: restartRes.changeName,
+        previousUsername: restartRes.previousUsername,
+        username: restartRes.username || 'LocalBot'
+      };
     }
 
     if (String(id).startsWith('sat_') || this.satelliteWorkers.has(String(id))) {
-      return this.restartSatelliteWorker(id);
+      return this.restartSatelliteWorker(id, { changeName });
     }
 
     const workers = await this.getAllWorkers();
     const worker = workers.find(w => String(w._id) === String(id));
     if (!worker) throw new Error('Không tìm thấy Worker.');
 
-    const res = await this.restartRemoteWorker(worker.url, worker.secret);
+    const res = await this.restartRemoteWorker(worker.url, worker.secret, { changeName });
     if (res && res.username) {
       await this.updateWorker(worker._id, { botUsername: res.username });
     }
@@ -1152,34 +1174,59 @@ class QueueDispatcher {
   }
 
   // Gửi lệnh restart tới toàn bộ Workers (Local + Remote Render + Satellite Wispbyte)
-  async restartAllWorkers() {
+  async restartAllWorkers(options = {}) {
+    const changeName = Boolean(options && options.changeName);
     const results = [];
     const workers = await this.getAllWorkers();
 
     if (this.localBot) {
       try {
-        const res = await this.restartWorkerById('local');
-        results.push({ type: 'local', name: 'Local Worker', success: true, username: res.username });
+        const res = await this.restartWorkerById('local', { changeName });
+        results.push({
+          type: 'local',
+          name: 'Local Worker',
+          success: true,
+          changeName: Boolean(res.changeName),
+          previousUsername: res.previousUsername || res.username,
+          username: res.username
+        });
       } catch (e) {
-        results.push({ type: 'local', name: 'Local Worker', success: false, error: e.message });
+        results.push({ type: 'local', name: 'Local Worker', success: false, changeName, error: e.message });
       }
     }
 
     for (const w of workers) {
       try {
-        const res = await this.restartRemoteWorker(w.url, w.secret);
-        results.push({ type: 'remote', name: w.name || w.url, success: true, username: res.username || 'RemoteBot' });
+        const res = await this.restartRemoteWorker(w.url, w.secret, { changeName });
+        if (res && res.username) {
+          await this.updateWorker(w._id, { botUsername: res.username });
+        }
+        results.push({
+          type: 'remote',
+          name: w.name || w.url,
+          success: true,
+          changeName: Boolean(res.changeName),
+          previousUsername: res.previousUsername || w.botUsername || 'N/A',
+          username: res.username || 'RemoteBot'
+        });
       } catch (e) {
-        results.push({ type: 'remote', name: w.name || w.url, success: false, error: e.message });
+        results.push({ type: 'remote', name: w.name || w.url, success: false, changeName, error: e.message });
       }
     }
 
     for (const [workerId, sat] of this.satelliteWorkers.entries()) {
       try {
-        const res = this.restartSatelliteWorker(workerId);
-        results.push({ type: 'satellite', name: sat.name || `Wispbyte-${workerId}`, success: true, username: res.username });
+        const res = this.restartSatelliteWorker(workerId, { changeName });
+        results.push({
+          type: 'satellite',
+          name: sat.name || `Wispbyte-${workerId}`,
+          success: true,
+          changeName: Boolean(res.changeName),
+          previousUsername: res.previousUsername,
+          username: res.username
+        });
       } catch (e) {
-        results.push({ type: 'satellite', name: sat.name || `Wispbyte-${workerId}`, success: false, error: e.message });
+        results.push({ type: 'satellite', name: sat.name || `Wispbyte-${workerId}`, success: false, changeName, error: e.message });
       }
     }
 

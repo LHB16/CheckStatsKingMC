@@ -19,15 +19,19 @@ import {
   Shuffle
 } from 'lucide-react';
 import { api } from '../api';
+import RestartModal from '../components/RestartModal';
 
 export default function WorkersPage() {
   const [workers, setWorkers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [actionMessage, setActionMessage] = useState(null);
   const [showAddModal, setShowAddModal] = useState(false);
   const [addForm, setAddForm] = useState({ name: '', url: '', secret: '' });
   const [adding, setAdding] = useState(false);
   const [operatingId, setOperatingId] = useState(null);
+  const [restartTarget, setRestartTarget] = useState(null); // { isAll: boolean, id?: string, name?: string, username?: string }
+  const [restarting, setRestarting] = useState(false);
 
   const fetchWorkers = async () => {
     try {
@@ -104,16 +108,43 @@ export default function WorkersPage() {
     }
   };
 
-  const handleRestart = async (id, name) => {
-    if (!window.confirm(`Gửi lệnh khởi động lại Minecraft Bot trên Worker "${name}"?`)) return;
-    setOperatingId(id);
+  const handleConfirmRestart = async (changeName) => {
+    if (!restartTarget) return;
+    setRestarting(true);
+    setActionMessage(null);
+    if (!restartTarget.isAll && restartTarget.id) {
+      setOperatingId(restartTarget.id);
+    }
+
     try {
-      const res = await api.restartWorker(id);
-      alert(`Đã khởi động lại thành công! Tên bot mới: ${res.data?.username || 'Mới'}`);
+      if (restartTarget.isAll) {
+        const res = await api.restartAllWorkers(changeName);
+        const list = Array.isArray(res.data) ? res.data : [];
+        const okCount = list.filter(r => r.success).length;
+        setActionMessage({
+          type: 'success',
+          text: changeName
+            ? `Đã gửi lệnh đổi tên + mật khẩu mới và restart tới ${okCount}/${list.length} Worker.`
+            : `Đã gửi lệnh restart (giữ nguyên tài khoản) tới ${okCount}/${list.length} Worker.`
+        });
+      } else {
+        const res = await api.restartWorker(restartTarget.id, changeName);
+        const data = res.data || {};
+        const newName = data.username || restartTarget.username || 'Mới';
+        setActionMessage({
+          type: 'success',
+          text: changeName
+            ? `Đã gửi lệnh đổi tài khoản & restart cho "${restartTarget.name}" (Tên mới: ${newName}).`
+            : `Đã gửi lệnh restart (giữ nguyên tên: ${newName}) cho "${restartTarget.name}".`
+        });
+      }
+      setRestartTarget(null);
       await fetchWorkers();
     } catch (err) {
-      alert(`Lỗi restart: ${err.message}`);
+      setRestartTarget(null);
+      setActionMessage({ type: 'error', text: `Lỗi restart: ${err.message}` });
     } finally {
+      setRestarting(false);
       setOperatingId(null);
     }
   };
@@ -146,7 +177,7 @@ export default function WorkersPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={fetchWorkers}
             className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700 transition-all cursor-pointer"
@@ -154,6 +185,17 @@ export default function WorkersPage() {
             <RefreshCw className="w-3.5 h-3.5 text-slate-400" strokeWidth={1.75} />
             <span>Làm mới</span>
           </button>
+
+          {workers.length > 0 && (
+            <button
+              onClick={() => setRestartTarget({ isAll: true })}
+              disabled={restarting}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 text-xs font-semibold border border-amber-500/30 transition-all cursor-pointer disabled:opacity-50"
+            >
+              <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} />
+              <span>Restart Tất Cả</span>
+            </button>
+          )}
 
           <button
             onClick={() => setShowAddModal(true)}
@@ -164,6 +206,29 @@ export default function WorkersPage() {
           </button>
         </div>
       </div>
+
+      {actionMessage && (
+        <div className={`p-4 rounded-xl text-sm flex items-center justify-between border ${
+          actionMessage.type === 'success'
+            ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
+            : 'bg-rose-500/10 border-rose-500/20 text-rose-300'
+        }`}>
+          <div className="flex items-center gap-2">
+            {actionMessage.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" strokeWidth={1.75} />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" strokeWidth={1.75} />
+            )}
+            <span>{actionMessage.text}</span>
+          </div>
+          <button
+            onClick={() => setActionMessage(null)}
+            className="text-xs opacity-70 hover:opacity-100 cursor-pointer ml-4"
+          >
+            Đóng
+          </button>
+        </div>
+      )}
 
       {error && (
         <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-sm flex items-center gap-2">
@@ -338,9 +403,14 @@ export default function WorkersPage() {
                     </button>
 
                     <button
-                      onClick={() => handleRestart(worker.id || worker._id, worker.name)}
-                      disabled={isOperating || !isActive}
-                      title="Khởi động lại Bot in-game"
+                      onClick={() => setRestartTarget({
+                        isAll: false,
+                        id: worker.id || worker._id,
+                        name: worker.name,
+                        username: worker.username
+                      })}
+                      disabled={isOperating || !isActive || restarting}
+                      title="Khởi động lại Bot in-game (Chọn giữ tên hoặc đổi tên)"
                       className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-400 text-xs transition-all cursor-pointer disabled:opacity-40"
                     >
                       <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -456,6 +526,16 @@ export default function WorkersPage() {
           </div>
         </div>
       )}
+
+      <RestartModal
+        isOpen={Boolean(restartTarget)}
+        onClose={() => setRestartTarget(null)}
+        isAll={Boolean(restartTarget?.isAll)}
+        targetLabel={restartTarget?.name || 'Worker'}
+        currentUsername={restartTarget?.username || ''}
+        loading={restarting}
+        onConfirm={handleConfirmRestart}
+      />
     </div>
   );
 }

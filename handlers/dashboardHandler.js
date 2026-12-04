@@ -319,10 +319,14 @@ async function handleDashboardRequest(req, res, context) {
       // POST /api/workers/:id/restart
       if (action === 'restart' && method === 'POST') {
         try {
-          const restartRes = await queueDispatcher.restartWorkerById(workerId);
+          const body = await parseJsonBody(req);
+          const changeName = Boolean(body && body.changeName);
+          const restartRes = await queueDispatcher.restartWorkerById(workerId, { changeName });
           return sendJson(res, 200, {
             success: true,
-            message: 'Đã gửi lệnh restart tới Worker',
+            message: changeName
+              ? 'Đã gửi lệnh đổi tên + mật khẩu mới và restart tới Worker'
+              : 'Đã gửi lệnh restart (giữ nguyên tên) tới Worker',
             data: restartRes
           });
         } catch (err) {
@@ -334,8 +338,10 @@ async function handleDashboardRequest(req, res, context) {
     // POST /api/workers-restart-all
     if (pathname === '/api/workers-restart-all' && method === 'POST') {
       try {
-        const results = await queueDispatcher.restartAllWorkers();
-        return sendJson(res, 200, { success: true, data: results });
+        const body = await parseJsonBody(req);
+        const changeName = Boolean(body && body.changeName);
+        const results = await queueDispatcher.restartAllWorkers({ changeName });
+        return sendJson(res, 200, { success: true, changeName, data: results });
       } catch (err) {
         return sendJson(res, 500, { success: false, error: err.message });
       }

@@ -215,6 +215,63 @@ async function safeSend(channel, payload) {
   return await channel.send(payload);
 }
 
+const RESTART_KEEP_MODES = new Set(['keep', 'giu', 'giuten', 'same', 'old']);
+const RESTART_RENAME_MODES = new Set(['rename', 'changename', 'change', 'new', 'random', 'doiten']);
+
+function parseRestartCommandArgs(rawArgs = []) {
+  const tokens = Array.isArray(rawArgs) ? rawArgs.map(t => String(t || '').trim()).filter(Boolean) : [];
+  if (tokens.length === 0) {
+    return { showHelp: false, changeName: false, target: 'all' };
+  }
+
+  const firstLower = tokens[0].toLowerCase();
+  if (firstLower === 'help' || firstLower === '?') {
+    return { showHelp: true, changeName: false, target: 'all' };
+  }
+
+  if (RESTART_RENAME_MODES.has(firstLower) || RESTART_KEEP_MODES.has(firstLower)) {
+    const changeName = RESTART_RENAME_MODES.has(firstLower);
+    const target = tokens.slice(1).join(' ').trim() || 'all';
+    return { showHelp: false, changeName, target };
+  }
+
+  if (tokens.length >= 2) {
+    const lastLower = tokens[tokens.length - 1].toLowerCase();
+    if (RESTART_RENAME_MODES.has(lastLower) || RESTART_KEEP_MODES.has(lastLower)) {
+      const changeName = RESTART_RENAME_MODES.has(lastLower);
+      const target = tokens.slice(0, -1).join(' ').trim() || 'all';
+      return { showHelp: false, changeName, target };
+    }
+  }
+
+  return {
+    showHelp: false,
+    changeName: false,
+    target: tokens.join(' ').trim() || 'all'
+  };
+}
+
+function findWorkerBySelector(allWorkers, selector) {
+  const targetArg = String(selector || '').trim();
+  if (!targetArg || !Array.isArray(allWorkers)) return null;
+
+  if (/^\d+$/.test(targetArg)) {
+    const wIdx = parseInt(targetArg, 10) - 1;
+    if (wIdx >= 0 && wIdx < allWorkers.length) {
+      return allWorkers[wIdx];
+    }
+    return null;
+  }
+
+  const lower = targetArg.toLowerCase();
+  return (
+    allWorkers.find(w => String(w.workerKey || w.id).toLowerCase() === lower) ||
+    allWorkers.find(w => String(w.name || '').toLowerCase() === lower) ||
+    allWorkers.find(w => String(w.name || '').toLowerCase().includes(lower)) ||
+    null
+  );
+}
+
 // Đường dẫn file lưu trữ tài khoản & mật khẩu Bot để tái sử dụng qua các lần khởi động lại (tránh bị khóa 100 acc/IP)
 const BOT_CREDENTIALS_FILE = path.join(__dirname, 'data', 'bot_credentials.json');
 const WORKER_CRED_CONFIG_KEY = 'bot_cred_' + (process.env.RENDER_SERVICE_ID || SATELLITE_WORKER_ID || 'local').replace(/[^a-zA-Z0-9_-]/g, '');
@@ -455,6 +512,18 @@ if (BOT_ROLE === 'worker' || BOT_ROLE === 'standalone') {
       saveBotCredentials(localMcBot.credentials, true);
     }
   });
+
+  // Đồng bộ lưu tài khoản khi đổi tên / mật khẩu hoặc yêu cầu đồng bộ trước lúc restart
+  localMcBot.on('credentialsUpdated', () => {
+    if (localMcBot && localMcBot.credentials) {
+      saveBotCredentials(localMcBot.credentials, true);
+    }
+  });
+  localMcBot.on('credentialsSyncRequested', () => {
+    if (localMcBot && localMcBot.credentials) {
+      saveBotCredentials(localMcBot.credentials, true);
+    }
+  });
   
   localMcBot.on('notifyAdmin', async (message) => {
     const MASTER_URL = await getEffectiveMasterUrl();
@@ -633,14 +702,17 @@ async function startSatelliteClientLoop() {
         applyMasterProxyConfig(data.proxyConfig, 'Đồng bộ Proxy từ Master');
       }
 
-      // 1. Nếu Master gửi lệnh restart (giữ nguyên tài khoản & mật khẩu cũ để tránh bị khóa 100 acc/IP)
+      // 1. Nếu Master gửi lệnh restart (giữ nguyên tài khoản cũ hoặc đổi tên + mật khẩu ngẫu nhiên mới)
       if (data.command === 'restart') {
-        saveBotCredentials(localMcBot.credentials, true);
-        console.log(`[Satellite-Worker] 🔄 Nhận lệnh restart từ Master. Giữ nguyên tài khoản cũ: [${localMcBot.credentials.username}]`);
-        if (localMcBot.bot) {
-          localMcBot.bot.end('Satellite remote restart request');
+        const changeName = Boolean(data.changeName);
+        const restartRes = localMcBot.restart({
+          changeName,
+          reason: changeName ? 'Satellite remote rename & restart request' : 'Satellite remote restart request'
+        });
+        if (restartRes.changeName) {
+          console.log(`[Satellite-Worker] 🔄 Nhận lệnh đổi tên + restart từ Master: [${restartRes.previousUsername}] ➔ [${restartRes.username}]`);
         } else {
-          localMcBot.scheduleReconnect();
+          console.log(`[Satellite-Worker] 🔄 Nhận lệnh restart từ Master. Giữ nguyên tài khoản cũ: [${restartRes.username}]`);
         }
         await new Promise(r => setTimeout(r, 2000));
         continue;
@@ -798,31 +870,18 @@ if (process.stdin && typeof process.stdin.on === 'function') {
       return;
     }
 
-    if (lower === '/restart' || lower === 'restart') {
+    if (lower === '/restart' || lower === 'restart' || lower === '/restart keep' || lower === 'restart keep') {
       if (localMcBot) {
-        saveBotCredentials(localMcBot.credentials, true);
-        console.log(`[Console] 🔄 Đang khởi động lại kết nối Minecraft Bot (giữ nguyên tài khoản [${localMcBot.credentials.username}])...`);
-        if (localMcBot.bot) {
-          localMcBot.bot.end('Console manual restart');
-        } else {
-          localMcBot.scheduleReconnect();
-        }
+        const restartRes = localMcBot.restart({ changeName: false, reason: 'Console manual restart' });
+        console.log(`[Console] 🔄 Đang khởi động lại kết nối Minecraft Bot (giữ nguyên tài khoản [${restartRes.username}])...`);
       }
       return;
     }
 
-    if (lower === '/resetacc' || lower === 'resetacc') {
+    if (lower === '/resetacc' || lower === 'resetacc' || lower === '/restart rename' || lower === 'restart rename') {
       if (localMcBot) {
-        const newName = generateRandomUsername(10);
-        localMcBot.credentials.username = newName;
-        localMcBot.credentials.password = generateRandomUsername(10);
-        saveBotCredentials(localMcBot.credentials, true);
-        console.log(`[Console] 🆕 Đã tạo tài khoản mới và lưu lại: [${newName}]...`);
-        if (localMcBot.bot) {
-          localMcBot.bot.end('Console manual resetacc');
-        } else {
-          localMcBot.scheduleReconnect();
-        }
+        const restartRes = localMcBot.restart({ changeName: true, reason: 'Console manual resetacc' });
+        console.log(`[Console] 🆕 Đã tạo tài khoản mới và lưu lại: [${restartRes.previousUsername}] ➔ [${restartRes.username}]...`);
       }
       return;
     }
@@ -1060,21 +1119,43 @@ const server = http.createServer(async (req, res) => {
       return res.end(JSON.stringify({ success: false, error: 'Node này không chạy Local Worker' }));
     }
 
-    saveBotCredentials(localMcBot.credentials, true);
-    console.log(`[Worker] 🔄 Nhận lệnh restart từ xa từ Master. Giữ nguyên tài khoản cũ: [${localMcBot.credentials.username}]`);
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', () => {
+      let payload = {};
+      if (body && body.trim()) {
+        try {
+          payload = JSON.parse(body);
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ success: false, error: 'Dữ liệu JSON không hợp lệ' }));
+        }
+      }
 
-    if (localMcBot.bot) {
-      localMcBot.bot.end('Remote restart request');
-    } else {
-      localMcBot.scheduleReconnect();
-    }
+      const changeName = Boolean(payload && payload.changeName);
+      const restartRes = localMcBot.restart({
+        changeName,
+        reason: changeName ? 'Remote rename & restart request' : 'Remote restart request'
+      });
 
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    return res.end(JSON.stringify({
-      success: true,
-      message: 'Đã nhận lệnh restart thành công (giữ nguyên tài khoản cũ)',
-      username: localMcBot.credentials.username
-    }));
+      if (restartRes.changeName) {
+        console.log(`[Worker] 🔄 Nhận lệnh đổi tên + restart từ Master: [${restartRes.previousUsername}] ➔ [${restartRes.username}]`);
+      } else {
+        console.log(`[Worker] 🔄 Nhận lệnh restart từ xa từ Master. Giữ nguyên tài khoản cũ: [${restartRes.username}]`);
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({
+        success: true,
+        changeName: restartRes.changeName,
+        previousUsername: restartRes.previousUsername,
+        username: restartRes.username,
+        message: restartRes.changeName
+          ? 'Đã đổi tài khoản ngẫu nhiên mới và nhận lệnh restart thành công'
+          : 'Đã nhận lệnh restart thành công (giữ nguyên tài khoản cũ)'
+      }));
+    });
+    return;
   }
 
   // Endpoint API nhận thông báo (từ Worker gửi về Master)
@@ -1945,7 +2026,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
     try {
       if (command === 'help') {
-         await safeSend(message.channel, '**Danh sách lệnh Admin:**\n- `!master [status/switch]`: Xem hoặc chuyển đổi quyền giữa 2 Master (Active / Standby)\n- `!status` hoặc `!workers`: Xem danh sách và trạng thái toàn bộ Workers (Local, Remote Render & Satellite Wispbyte)\n- `!proxy [list/mode/add/shared/remove/test/rotate/rebalance/help]`: Quản lý Proxy dùng chung hoặc tự phân phối nhiều Proxy cho Workers\n- `!bothost [list/add/deploy/remind/delete]`: Quản lý Worker trên Bot-Hosting.net & tự động gửi link nhắc hạn 8h sáng\n- `!wispbyte [list/add/remove/check]`: Quản lý đa tài khoản Wispbyte & tự động truy cập Client Panel 24h/lần\n- `!restart`: Random tên mới và khởi động lại bot ngay lập tức\n- `!mode` hoặc `!render`: Chuyển đổi chế độ hiển thị danh sách (Text / Image)\n- `!toggle off/on [lời nhắn]`: Bật/tắt việc nhận Slash Commands từ user khác.\n- `!ai off/on [lời nhắn]`: Bật/tắt tính năng trò chuyện AI với người dùng.\n- `!tracker off/on` (hoặc `!track off/on`): Tắt/bật toàn bộ tính năng theo dõi số dư (ẩn nút & dừng lịch)\n- `!tracker [trang]`: Xem danh sách và trạng thái theo dõi số dư định kỳ (phân trang)\n- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n- `!tracker check`: Kích hoạt vòng lặp check bal cho các người chơi ngay lập tức');
+         await safeSend(message.channel, '**Danh sách lệnh Admin:**\n- `!master [status/switch]`: Xem hoặc chuyển đổi quyền giữa 2 Master (Active / Standby)\n- `!status` hoặc `!workers`: Xem danh sách và trạng thái toàn bộ Workers (Local, Remote Render & Satellite Wispbyte)\n- `!proxy [list/mode/add/shared/remove/test/rotate/rebalance/help]`: Quản lý Proxy dùng chung hoặc tự phân phối nhiều Proxy cho Workers\n- `!bothost [list/add/deploy/remind/delete]`: Quản lý Worker trên Bot-Hosting.net & tự động gửi link nhắc hạn 8h sáng\n- `!wispbyte [list/add/remove/check]`: Quản lý đa tài khoản Wispbyte & tự động truy cập Client Panel 24h/lần\n- `!restart [keep|rename] [stt|tên_worker|all]`: Khởi động lại Bot (mặc định `keep` giữ nguyên tên; dùng `rename` để random tên + mật khẩu mới cho 1 hoặc tất cả Worker)\n- `!mode` hoặc `!render`: Chuyển đổi chế độ hiển thị danh sách (Text / Image)\n- `!toggle off/on [lời nhắn]`: Bật/tắt việc nhận Slash Commands từ user khác.\n- `!ai off/on [lời nhắn]`: Bật/tắt tính năng trò chuyện AI với người dùng.\n- `!tracker off/on` (hoặc `!track off/on`): Tắt/bật toàn bộ tính năng theo dõi số dư (ẩn nút & dừng lịch)\n- `!tracker [trang]`: Xem danh sách và trạng thái theo dõi số dư định kỳ (phân trang)\n- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n- `!tracker check`: Kích hoạt vòng lặp check bal cho các người chơi ngay lập tức');
       } else if (command === 'proxy' || command === 'proxies') {
          const sub = (args.shift() || 'list').toLowerCase();
          if (sub === 'help') {
@@ -2103,17 +2184,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
              );
            }
            const allWorkers = await queueDispatcher.getAllWorkersStatus();
-           let matchedWorker = null;
-           if (/^\d+$/.test(targetArg)) {
-             const wIdx = parseInt(targetArg, 10) - 1;
-             if (wIdx >= 0 && wIdx < allWorkers.length) matchedWorker = allWorkers[wIdx];
-           }
-           if (!matchedWorker) {
-             matchedWorker = allWorkers.find(
-               w => String(w.workerKey || w.id).toLowerCase() === targetArg.toLowerCase() ||
-                    String(w.name || '').toLowerCase().includes(targetArg.toLowerCase())
-             );
-           }
+           const matchedWorker = findWorkerBySelector(allWorkers, targetArg);
            if (!matchedWorker) {
              return await safeSend(message.channel, `⚠️ Không tìm thấy Worker \`${targetArg}\`. Dùng \`!status\` để xem số thứ tự Worker.`);
            }
@@ -2496,24 +2567,95 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
           await safeSend(message.channel, text);
       } else if (command === 'restart') {
-         const statusMsg = await message.channel.send('🔄 **Đang gửi yêu cầu khởi động lại (restart) tới tất cả các Workers...**');
-         const results = await queueDispatcher.restartAllWorkers();
+         const { showHelp, changeName, target } = parseRestartCommandArgs(args);
 
-         if (results.length === 0) {
-           const barrierEmoji = getCustomEmoji('barrier');
-           await statusMsg.edit(`${barrierEmoji} Hiện không tìm thấy Worker nào (Local hoặc Remote) được cấu hình để restart.`);
-           return;
+         if (showHelp) {
+           return await safeSend(
+             message.channel,
+             '📖 **Hướng dẫn lệnh `!restart` (Khởi động lại Worker Bot):**\n' +
+             '• `!restart` hoặc `!restart keep [all]`: Khởi động lại **tất cả** Workers và **giữ nguyên tên + mật khẩu cũ** *(mặc định)*\n' +
+             '• `!restart rename [all]` (hoặc `changename`): Đổi **tên + mật khẩu ngẫu nhiên mới** và khởi động lại **tất cả** Workers\n' +
+             '• `!restart keep <stt|tên_worker>`: Khởi động lại **1 Worker** cụ thể và giữ nguyên tên cũ *(VD: `!restart keep 1`, `!restart 1`)*\n' +
+             '• `!restart rename <stt|tên_worker>`: Đổi tên + mật khẩu mới và khởi động lại **1 Worker** cụ thể *(VD: `!restart rename 1`, `!restart rename Wispbyte-1`)*\n' +
+             '> 💡 Dùng `!status` để xem số thứ tự (`1`, `2`, ...) và tên các Worker.'
+           );
          }
 
-         let replyText = `✅ **ĐÃ GỬI LỆNH RESTART TỚI TẤT CẢ WORKERS (${results.length}):**\n\n`;
+         const modeLabel = changeName ? 'Đổi tên + mật khẩu ngẫu nhiên mới' : 'Giữ nguyên tài khoản cũ';
+         const isAllTargets = !target || target.toLowerCase() === 'all';
+         let results = [];
+         let statusMsg = null;
+
+         if (isAllTargets) {
+           statusMsg = await message.channel.send(`🔄 **Đang gửi lệnh restart (${modeLabel}) tới tất cả các Workers...**`);
+           results = await queueDispatcher.restartAllWorkers({ changeName });
+
+           if (results.length === 0) {
+             const barrierEmoji = getCustomEmoji('barrier');
+             await statusMsg.edit(`${barrierEmoji} Hiện không tìm thấy Worker nào (Local hoặc Remote) được cấu hình để restart.`);
+             return;
+           }
+         } else {
+           const allWorkers = await queueDispatcher.getAllWorkersStatus();
+           const matchedWorker = findWorkerBySelector(allWorkers, target);
+           if (!matchedWorker) {
+             return await safeSend(
+               message.channel,
+               `⚠️ Không tìm thấy Worker \`${target}\` (hiện có **${allWorkers.length}** Worker).\n` +
+               `Cú pháp: \`!restart [keep|rename] [stt|tên_worker|all]\` (VD: \`!restart\`, \`!restart rename all\`, \`!restart rename 1\`, \`!restart keep 1\`). Dùng \`!status\` để xem danh sách.`
+             );
+           }
+
+           statusMsg = await message.channel.send(`🔄 **Đang gửi lệnh restart (${modeLabel}) tới Worker \`${matchedWorker.name}\`...**`);
+           try {
+             const res = await queueDispatcher.restartWorkerById(matchedWorker.id, { changeName });
+             results.push({
+               type: matchedWorker.type,
+               name: matchedWorker.name,
+               success: true,
+               changeName: Boolean(res.changeName),
+               previousUsername: res.previousUsername || matchedWorker.username || 'N/A',
+               username: res.username || matchedWorker.username || 'N/A'
+             });
+           } catch (err) {
+             results.push({
+               type: matchedWorker.type,
+               name: matchedWorker.name,
+               success: false,
+               changeName,
+               error: err.message
+             });
+           }
+         }
+
+         const scopeTitle = isAllTargets ? `TẤT CẢ WORKERS (${results.length})` : `WORKER [${results[0]?.name || target}]`;
+         let replyText = `✅ **ĐÃ GỬI LỆNH RESTART TỚI ${scopeTitle}**\n• Chế độ: **${modeLabel}**\n\n`;
          results.forEach((res, idx) => {
            if (res.success) {
-             replyText += `**${idx + 1}. [${res.type.toUpperCase()}] ${res.name}**\n   - Trạng thái: 🟢 Đã nhận lệnh restart (Giữ nguyên tài khoản: \`${res.username}\`)\n`;
+             let accountInfo = '';
+             if (res.changeName) {
+               if (res.type === 'satellite') {
+                 accountInfo = `Đã xếp lệnh đổi tài khoản mới (Tên cũ: \`${res.previousUsername || 'N/A'}\` → Đang tạo tên mới)`;
+               } else if (res.previousUsername && res.username && res.previousUsername !== res.username) {
+                 accountInfo = `Đổi tài khoản: \`${res.previousUsername}\` → \`${res.username}\``;
+               } else {
+                 accountInfo = `Tên bot: \`${res.username}\``;
+               }
+             } else {
+               accountInfo = `Giữ nguyên tài khoản: \`${res.username}\``;
+             }
+             replyText += `**${idx + 1}. [${String(res.type || 'worker').toUpperCase()}] ${res.name}**\n   - Trạng thái: 🟢 ${accountInfo}\n`;
            } else {
-             replyText += `**${idx + 1}. [${res.type.toUpperCase()}] ${res.name}**\n   - Trạng thái: ❌ Thất bại (\`${res.error}\`)\n`;
+             replyText += `**${idx + 1}. [${String(res.type || 'worker').toUpperCase()}] ${res.name}**\n   - Trạng thái: ❌ Thất bại (\`${res.error}\`)\n`;
            }
          });
-         await statusMsg.edit(replyText);
+
+         if (replyText.length <= 1950) {
+           await statusMsg.edit(replyText);
+         } else {
+           await statusMsg.delete().catch(() => {});
+           await safeSend(message.channel, replyText);
+         }
       } else if (command === 'toggle') {
          const sub = args.shift()?.toLowerCase();
          if (sub === 'off') {
