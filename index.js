@@ -2032,7 +2032,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
     // Danh sách lệnh hợp lệ
     const allowedCommands = ['stats', 'order', 'bal', 'ah', 'amethyst', 'online', 'ping', 'help', 'lb', 'donate', 'bounty', 'item', 'math', 'ai', 'chat'];
-    const adminCommands = ['help', 'status', 'worker', 'workers', 'proxy', 'proxies', 'restart', 'mode', 'render', 'toggle', 'ai', 'tracker', 'track', 'theodoi', 'master', 'failover', 'wispbyte', 'bothost', 'bh', 'thongke'];
+    const adminCommands = ['help', 'status', 'worker', 'workers', 'proxy', 'proxies', 'proxy5stars', 'p5s', 'admin', 'restart', 'mode', 'render', 'toggle', 'ai', 'tracker', 'track', 'theodoi', 'master', 'failover', 'wispbyte', 'bothost', 'bh', 'thongke'];
 
     // 2. Kiểm tra xem có phải lệnh game/người dùng hay không
     // Hỗ trợ: ?stats trong server hoặc stats trong DM
