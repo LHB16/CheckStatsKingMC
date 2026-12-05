@@ -1945,7 +1945,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
     if (isReportHandled) return;
 
     // Xử lý nút bảng điều khiển Proxy5Stars trong DM Admin
-    const isProxyButtonHandled = await handleProxyButtons(interaction);
+    const isProxyButtonHandled = await handleProxyButtons(interaction, queueDispatcher);
     if (isProxyButtonHandled) return;
 
     // Xử lý nút Theo dõi & Xuất biểu đồ số dư

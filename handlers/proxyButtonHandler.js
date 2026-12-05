@@ -2,10 +2,25 @@
  * handlers/proxyButtonHandler.js - Xử lý tương tác nút bấm Proxy5Stars trong DM Admin
  */
 
-const { EmbedBuilder, ActionRowBuilder, StringSelectMenuBuilder } = require('discord.js');
+const {
+  EmbedBuilder,
+  ActionRowBuilder,
+  StringSelectMenuBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle
+} = require('discord.js');
 const proxy5stars = require('../helpers/proxy5starsHelper');
 const proxyManager = require('../helpers/proxyManager');
-const queueDispatcher = require('../queue-dispatcher');
+
+async function syncWorkersSafe(queueDispatcher, reason) {
+  if (queueDispatcher && typeof queueDispatcher.syncAllWorkersProxy === 'function') {
+    return await queueDispatcher.syncAllWorkersProxy(reason);
+  }
+  return { total: 0, syncedCount: 0, failedCount: 0, missingDispatcher: true, details: [] };
+}
 
 async function resolveProxy5StarsId(targetToken) {
   if (!targetToken || targetToken === 'none') return { idproxy: null, localProxy: null, matched: null };
@@ -14,7 +29,12 @@ async function resolveProxy5StarsId(targetToken) {
     const idproxy = targetToken.slice(3);
     const list = await proxy5stars.listProxies({ idproxy }).catch(() => []);
     const matched = list[0] || null;
-    return { idproxy, localProxy: null, matched };
+    let localProxy = null;
+    if (matched) {
+      const hostPort = String(matched.proxy_socks || matched.proxy || '').split(':').slice(0, 2).join(':');
+      localProxy = (proxyManager.proxies || []).find(p => `${p.host}:${p.port}` === hostPort) || null;
+    }
+    return { idproxy, localProxy, matched };
   }
 
   if (targetToken.startsWith('local_')) {
@@ -31,14 +51,170 @@ async function resolveProxy5StarsId(targetToken) {
   return { idproxy: targetToken, localProxy: null, matched: null };
 }
 
+function getPoolStatusFor5StarsItem(item) {
+  const raw = String(item?.proxy_socks || item?.proxy || '').trim();
+  const ipPort = raw.split(':').slice(0, 2).join(':');
+  const settings = proxyManager.getSettings();
+  const localProxy = (proxyManager.proxies || []).find(p => `${p.host}:${p.port}` === ipPort) || null;
+  const isSharedActive = Boolean(localProxy && settings.mode === 'shared' && settings.sharedProxyId === localProxy.id);
+  const inPool = Boolean(localProxy);
+
+  let tag = '⚪ CHƯA VÀO POOL';
+  if (isSharedActive) tag = '🟢 ĐANG DÙNG (POOL)';
+  else if (inPool) tag = '🟡 TRONG POOL';
+
+  return { ipPort, inPool, isSharedActive, localProxy, tag };
+}
+
+function buildProxyListComponents(items, { includeChangeMenu = false } = {}) {
+  const limited = items.slice(0, 25);
+  const rows = [];
+
+  if (limited.length > 0) {
+    const pickOptions = limited.map(item => {
+      const { ipPort, tag } = getPoolStatusFor5StarsItem(item);
+      return {
+        label: `[${tag.replace(/^[^\s]+\s/, '')}] ${ipPort || 'N/A'} — ID ${item.idproxy}`.slice(0, 100),
+        description: `${item.giao_thuc || 'N/A'} | Đơn ${item.ma_don} | ${item.san_pham || item.nhom} | Còn ${item.con_lai_ngay}d`.slice(0, 100),
+        value: String(item.idproxy)
+      };
+    });
+
+    rows.push(
+      new ActionRowBuilder().addComponents(
+        new StringSelectMenuBuilder()
+          .setCustomId('p5s_pick_proxy')
+          .setPlaceholder('📥 Chọn 1 hoặc nhiều Proxy để THÊM VÀO POOL...')
+          .setMinValues(1)
+          .setMaxValues(Math.min(pickOptions.length, 25))
+          .addOptions(pickOptions)
+      )
+    );
+
+    if (includeChangeMenu) {
+      const changeOptions = limited.map(item => {
+        const { ipPort, tag } = getPoolStatusFor5StarsItem(item);
+        return {
+          label: `Đổi ID ${item.idproxy} (${ipPort || 'N/A'}) — ${tag.replace(/^[^\s]+\s/, '')}`.slice(0, 100),
+          description: `Cấp mới cùng gói ${item.san_pham || item.nhom} (${item.giao_thuc || 'N/A'}) | Đơn ${item.ma_don}`.slice(0, 100),
+          value: `id_${item.idproxy}`
+        };
+      });
+
+      rows.push(
+        new ActionRowBuilder().addComponents(
+          new StringSelectMenuBuilder()
+            .setCustomId('p5s_pick_for_change')
+            .setPlaceholder('🔄 Chọn 1 Proxy để ĐỔI PROXY MỚI (sẽ hỏi xác nhận)...')
+            .setMinValues(1)
+            .setMaxValues(1)
+            .addOptions(changeOptions)
+        )
+      );
+    }
+  }
+
+  rows.push(
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId('p5s_search_modal')
+        .setLabel('Tìm kiếm Proxy (ID / IP / Đơn)')
+        .setEmoji('🔍')
+        .setStyle(ButtonStyle.Secondary)
+    )
+  );
+
+  return rows;
+}
+
+function buildSearchModal() {
+  const modal = new ModalBuilder()
+    .setCustomId('p5s_search_submit')
+    .setTitle('🔍 Tìm kiếm Proxy trên Proxy5Stars');
+
+  const queryInput = new TextInputBuilder()
+    .setCustomId('query')
+    .setLabel('Từ khóa (ID proxy, IP, Mã đơn, Giao thức)')
+    .setPlaceholder('VD: 103.1.2.3 hoặc 12345 hoặc SOCKS5 (để trống = hiện tất cả)')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(false)
+    .setMaxLength(100);
+
+  modal.addComponents(new ActionRowBuilder().addComponents(queryInput));
+  return modal;
+}
+
+async function sendChangeConfirmation(interaction, targetToken, { useEditReply = true } = {}) {
+  const { idproxy, localProxy, matched } = await resolveProxy5StarsId(targetToken);
+  if (!idproxy) {
+    const msg = '❌ Không xác định được `idproxy` trên Proxy5Stars để đổi proxy mới.';
+    if (useEditReply) await interaction.editReply(msg);
+    else await interaction.reply({ content: msg, ephemeral: true });
+    return;
+  }
+
+  const rawOld = matched?.proxy_socks || matched?.proxy || '';
+  const oldIpPort = rawOld
+    ? rawOld.split(':').slice(0, 2).join(':')
+    : (localProxy ? `${localProxy.host}:${localProxy.port}` : 'N/A');
+  const proto = matched?.giao_thuc || (localProxy?.protocol === 'http' ? 'HTTP' : 'SOCKS5');
+  const productName = matched?.san_pham || matched?.nhom || 'Cùng gói hiện tại';
+  const orderCode = matched?.ma_don || 'N/A';
+
+  const confirmEmbed = new EmbedBuilder()
+    .setTitle('⚠️ XÁC NHẬN ĐỔI PROXY MỚI')
+    .setColor(0xf59e0b)
+    .setDescription('Vui lòng kiểm tra kỹ thông tin proxy cũ sẽ bị thay thế và proxy mới sẽ được cấp:')
+    .addFields(
+      {
+        name: '📤 Proxy cũ sẽ bị thu hồi & thay thế',
+        value:
+          `• **ID Proxy:** \`${idproxy}\` | **Mã đơn:** \`${orderCode}\`\n` +
+          `• **IP:Port:** \`${oldIpPort}\` (${proto})\n` +
+          `• **Trạng thái Pool:** ${localProxy ? '🟡 Đang nằm trong Pool' : '⚪ Chưa nằm trong Pool'}`,
+        inline: false
+      },
+      {
+        name: '📥 Proxy mới sẽ được cấp',
+        value:
+          `• Proxy5Stars sẽ cấp **1 Proxy mới** thuộc gói \`${productName}\` — giao thức \`${proto}\`.\n` +
+          `• **Tự động vào Pool:** Có — Bot sẽ tự thêm proxy mới vào Pool, xóa proxy cũ khỏi Pool, cập nhật \`sharedProxyId\` (nếu dùng chế độ \`shared\`) và đồng bộ xuống toàn bộ Workers.`,
+        inline: false
+      }
+    )
+    .setFooter({ text: 'Thao tác này có thể phát sinh phí đổi trên Proxy5Stars và làm ngắt kết nối IP cũ.' });
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`p5s_confirm_change_${targetToken}`)
+      .setLabel('Xác nhận Đổi Proxy')
+      .setEmoji('✅')
+      .setStyle(ButtonStyle.Danger),
+    new ButtonBuilder()
+      .setCustomId('p5s_cancel')
+      .setLabel('Hủy bỏ')
+      .setEmoji('❌')
+      .setStyle(ButtonStyle.Secondary)
+  );
+
+  const payload = { content: null, embeds: [confirmEmbed], components: [row] };
+  if (useEditReply) {
+    await interaction.editReply(payload);
+  } else {
+    await interaction.reply({ ...payload, ephemeral: true });
+  }
+}
+
 /**
  * @param {import('discord.js').Interaction} interaction
+ * @param {import('../queue-dispatcher') | null} queueDispatcher
  * @returns {Promise<boolean>}
  */
-async function handleProxyButtons(interaction) {
+async function handleProxyButtons(interaction, queueDispatcher = null) {
   const isBtn = interaction.isButton && interaction.isButton();
   const isSelect = interaction.isStringSelectMenu && interaction.isStringSelectMenu();
-  if (!isBtn && !isSelect) return false;
+  const isModal = interaction.isModalSubmit && interaction.isModalSubmit();
+  if (!isBtn && !isSelect && !isModal) return false;
 
   const { customId } = interaction;
   if (!customId.startsWith('p5s_')) return false;
@@ -52,10 +228,84 @@ async function handleProxyButtons(interaction) {
     return true;
   }
 
-  await interaction.deferReply({ ephemeral: true });
+  // Mở Modal tìm kiếm ngay (không được deferReply trước showModal)
+  if (isBtn && customId === 'p5s_search_modal') {
+    await interaction.showModal(buildSearchModal());
+    return true;
+  }
+
+  // Hủy xác nhận nhanh trên tin nhắn ephemeral
+  if (isBtn && customId === 'p5s_cancel') {
+    await interaction.update({
+      content: '🚫 Đã hủy thao tác.',
+      embeds: [],
+      components: []
+    });
+    return true;
+  }
+
+  const isConfirmAction = isBtn && customId.startsWith('p5s_confirm_');
+  if (isConfirmAction) {
+    await interaction.deferUpdate();
+  } else {
+    await interaction.deferReply({ ephemeral: true });
+  }
 
   try {
-    // 0. Xử lý khi Admin chọn Proxy từ Dropdown Menu (chỉ thêm đúng proxy đã chọn vào Pool)
+    // 0a. Xử lý Submit Modal Tìm kiếm Proxy
+    if (isModal && customId === 'p5s_search_submit') {
+      const query = (interaction.fields.getTextInputValue('query') || '').trim().toLowerCase();
+      const list = await proxy5stars.listProxies();
+      const running = list.filter(p => !p.trang_thai || p.trang_thai === 'dang_chay');
+
+      const filtered = query
+        ? running.filter(item => {
+            const haystack = [
+              item.idproxy,
+              item.ma_don,
+              item.proxy,
+              item.proxy_socks,
+              item.giao_thuc,
+              item.san_pham,
+              item.nhom
+            ]
+              .map(v => String(v || '').toLowerCase())
+              .join(' ');
+            return haystack.includes(query);
+          })
+        : running;
+
+      if (filtered.length === 0) {
+        await interaction.editReply({
+          content: `⚠️ Không tìm thấy proxy đang hoạt động nào khớp với từ khóa \`${query}\`.`,
+          components: buildProxyListComponents([], { includeChangeMenu: false })
+        });
+        return true;
+      }
+
+      const previewLines = filtered.slice(0, 15).map((item, idx) => {
+        const { ipPort, tag } = getPoolStatusFor5StarsItem(item);
+        return `**#${idx + 1}** ${tag} | ID \`${item.idproxy}\` | \`${ipPort || 'N/A'}\` (${item.giao_thuc || 'N/A'}) | Đơn \`${item.ma_don}\` — còn \`${item.con_lai_ngay}d\``;
+      });
+
+      const embed = new EmbedBuilder()
+        .setTitle(`🔍 KẾT QUẢ TÌM KIẾM PROXY${query ? `: "${query}"` : ' (TẤT CẢ)'}`)
+        .setColor(0x3b82f6)
+        .setDescription(
+          `Tìm thấy **${filtered.length}** proxy đang hoạt động` +
+          (filtered.length > 25 ? ' *(Menu hiển thị tối đa 25 mục đầu, hãy nhập từ khóa cụ thể hơn nếu cần)*.' : '.') +
+          `\n\n${previewLines.join('\n')}`
+        )
+        .setFooter({ text: 'Menu 1: Thêm vào Pool | Menu 2: Chọn 1 Proxy để Đổi Proxy mới (có bước xác nhận).' });
+
+      await interaction.editReply({
+        embeds: [embed],
+        components: buildProxyListComponents(filtered, { includeChangeMenu: true })
+      });
+      return true;
+    }
+
+    // 0b. Xử lý khi Admin chọn Proxy từ Dropdown Menu (chỉ thêm đúng proxy đã chọn vào Pool)
     if (isSelect && customId === 'p5s_pick_proxy') {
       const selectedIds = interaction.values || [];
       if (selectedIds.length === 0) {
@@ -84,16 +334,31 @@ async function handleProxyButtons(interaction) {
         proxies: proxyStrings,
         label: 'Proxy5Stars'
       });
-      const syncRes = await queueDispatcher.syncAllWorkersProxy('Thêm Proxy đã chọn từ Proxy5Stars');
+      const syncRes = await syncWorkersSafe(queueDispatcher, 'Thêm Proxy đã chọn từ Proxy5Stars');
+      const syncNote = syncRes.missingDispatcher
+        ? '⚠️ Chưa có `queueDispatcher` đang chạy để đồng bộ xuống Worker.'
+        : `• Đã đồng bộ tới **${syncRes.syncedCount}/${syncRes.total}** Worker.`;
 
       await interaction.editReply(
         `✅ **Đã thêm ${proxyStrings.length} Proxy bạn chọn vào Pool (giữ nguyên các proxy cũ):**\n` +
         `• ID đã chọn: ${chosenItems.map(i => `\`${i.idproxy}\``).join(', ')}\n` +
         `• Thêm mới: **${addRes.addedCount}** | Cập nhật: **${addRes.updatedCount}**\n` +
-        `• Đã đồng bộ tới **${syncRes.syncedCount}/${syncRes.total}** Worker.`
+        syncNote
       );
       return true;
     }
+
+    // 0c. Chọn 1 Proxy từ kết quả tìm kiếm để Đổi Proxy mới (hiện xác nhận trước)
+    if (isSelect && customId === 'p5s_pick_for_change') {
+      const targetToken = interaction.values?.[0];
+      if (!targetToken) {
+        await interaction.editReply('⚠️ Bạn chưa chọn proxy nào để đổi.');
+        return true;
+      }
+      await sendChangeConfirmation(interaction, targetToken, { useEditReply: true });
+      return true;
+    }
+
     // 1. Kiểm tra số dư & danh sách đơn hàng Proxy5Stars
     if (customId === 'p5s_status') {
       const [balRes, list] = await Promise.all([
@@ -102,9 +367,8 @@ async function handleProxyButtons(interaction) {
       ]);
 
       const lines = list.slice(0, 10).map((item, idx) => {
-        const raw = item.proxy_socks || item.proxy || 'N/A';
-        const ipPort = raw.split(':').slice(0, 2).join(':');
-        return `**#${idx + 1}** ID \`${item.idproxy}\` | Đơn \`${item.ma_don}\` | \`${ipPort}\` (${item.giao_thuc || 'N/A'}) — \`${item.trang_thai}\` (còn \`${item.con_lai_ngay}d\`)`;
+        const { ipPort, tag } = getPoolStatusFor5StarsItem(item);
+        return `**#${idx + 1}** ${tag} | ID \`${item.idproxy}\` | Đơn \`${item.ma_don}\` | \`${ipPort || 'N/A'}\` (${item.giao_thuc || 'N/A'}) — \`${item.trang_thai}\` (còn \`${item.con_lai_ngay}d\`)`;
       });
 
       const embed = new EmbedBuilder()
@@ -125,7 +389,7 @@ async function handleProxyButtons(interaction) {
       return true;
     }
 
-    // 2. Mở Dropdown chọn Proxy cụ thể từ Proxy5Stars để thêm vào Pool
+    // 2. Mở Dropdown chọn Proxy cụ thể từ Proxy5Stars để thêm vào Pool (kèm nút Tìm kiếm)
     if (customId === 'p5s_select_menu') {
       const list = await proxy5stars.listProxies();
       const running = list.filter(p => !p.trang_thai || p.trang_thai === 'dang_chay');
@@ -134,27 +398,13 @@ async function handleProxyButtons(interaction) {
         return true;
       }
 
-      const options = running.slice(0, 25).map(item => {
-        const raw = item.proxy_socks || item.proxy || 'N/A';
-        const ipPort = raw.split(':').slice(0, 2).join(':');
-        return {
-          label: `${ipPort} (${item.giao_thuc || 'N/A'}) — ID ${item.idproxy}`.slice(0, 100),
-          description: `Đơn ${item.ma_don} | ${item.san_pham || item.nhom} | Còn ${item.con_lai_ngay} ngày`.slice(0, 100),
-          value: String(item.idproxy)
-        };
-      });
+      const extraNote = running.length > 25
+        ? `\n⚠️ Hiện có **${running.length}** proxy — menu hiển thị 25 proxy đầu. Dùng nút **🔍 Tìm kiếm Proxy** bên dưới để lọc nhanh theo IP / ID / Mã đơn.`
+        : '';
 
-      const selectMenu = new StringSelectMenuBuilder()
-        .setCustomId('p5s_pick_proxy')
-        .setPlaceholder('Chọn 1 hoặc nhiều Proxy muốn thêm vào Pool...')
-        .setMinValues(1)
-        .setMaxValues(Math.min(options.length, 25))
-        .addOptions(options);
-
-      const row = new ActionRowBuilder().addComponents(selectMenu);
       await interaction.editReply({
-        content: '📥 **Chọn Proxy từ tài khoản Proxy5Stars** (chỉ các proxy bạn chọn mới được thêm vào Pool hiện tại):',
-        components: [row]
+        content: `📥 **Chọn Proxy từ tài khoản Proxy5Stars** (chỉ các proxy bạn chọn mới được thêm vào Pool hiện tại):${extraNote}`,
+        components: buildProxyListComponents(running, { includeChangeMenu: true })
       });
       return true;
     }
@@ -165,7 +415,6 @@ async function handleProxyButtons(interaction) {
       const nextState = !cfg.autoRenewEnabled;
       await proxy5stars.saveConfig({ autoRenewEnabled: nextState });
 
-      // Cập nhật lại bảng Sticky DM hiện tại nếu có thể
       try {
         const settings = proxyManager.getSettings();
         const targetProxy = settings.sharedProxyId
@@ -212,34 +461,100 @@ async function handleProxyButtons(interaction) {
       return true;
     }
 
-    // 4. Gia hạn Proxy (+1 ngày hoặc +7 ngày)
+    // 4a. Hỏi xác nhận Gia hạn Proxy (+1 ngày hoặc +7 ngày)
     if (customId.startsWith('p5s_renew_')) {
       const parts = customId.split('_');
       const days = parseInt(parts[2], 10) || 1;
       const targetToken = parts.slice(3).join('_');
+      const [{ idproxy, matched }, balRes] = await Promise.all([
+        resolveProxy5StarsId(targetToken),
+        proxy5stars.getBalance().catch(() => null)
+      ]);
+
+      if (!idproxy) {
+        await interaction.editReply('❌ Không xác định được `idproxy` trên Proxy5Stars để gia hạn. Hãy dùng nút **Chọn Proxy vào Pool** hoặc kiểm tra lệnh `!p5s list`.');
+        return true;
+      }
+
+      const raw = matched?.proxy_socks || matched?.proxy || '';
+      const ipPort = raw ? raw.split(':').slice(0, 2).join(':') : 'N/A';
+
+      const confirmEmbed = new EmbedBuilder()
+        .setTitle(`⏳ XÁC NHẬN GIA HẠN PROXY (+${days} NGÀY)`)
+        .setColor(0x22c55e)
+        .setDescription('Thao tác này sẽ **trừ tiền trực tiếp** từ số dư tài khoản Proxy5Stars của bạn.')
+        .addFields(
+          { name: '🆔 ID Proxy', value: `\`${idproxy}\``, inline: true },
+          { name: '🌐 IP:Port', value: `\`${ipPort}\``, inline: true },
+          { name: '📦 Mã đơn', value: `\`${matched?.ma_don || 'N/A'}\``, inline: true },
+          { name: '📅 Thời gian thêm', value: `**+${days} ngày**`, inline: true },
+          { name: '💰 Số dư hiện tại', value: `**${proxy5stars.formatVnd(balRes?.so_du)}**`, inline: true }
+        );
+
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`p5s_confirm_renew_${days}_${targetToken}`)
+          .setLabel(`Xác nhận Gia hạn +${days} ngày`)
+          .setEmoji('✅')
+          .setStyle(ButtonStyle.Success),
+        new ButtonBuilder()
+          .setCustomId('p5s_cancel')
+          .setLabel('Hủy bỏ')
+          .setEmoji('❌')
+          .setStyle(ButtonStyle.Secondary)
+      );
+
+      await interaction.editReply({ embeds: [confirmEmbed], components: [row] });
+      return true;
+    }
+
+    // 4b. Thực thi Gia hạn sau khi Admin xác nhận
+    if (customId.startsWith('p5s_confirm_renew_')) {
+      const parts = customId.split('_');
+      // p5s_confirm_renew_<days>_<targetToken>
+      const days = parseInt(parts[3], 10) || 1;
+      const targetToken = parts.slice(4).join('_');
       const { idproxy } = await resolveProxy5StarsId(targetToken);
 
       if (!idproxy) {
-        await interaction.editReply('❌ Không xác định được `idproxy` trên Proxy5Stars để gia hạn. Hãy dùng nút **Đồng bộ Pool 5Stars** hoặc kiểm tra lệnh `!p5s list`.');
+        await interaction.editReply({
+          content: '❌ Không xác định được `idproxy` trên Proxy5Stars để gia hạn.',
+          embeds: [],
+          components: []
+        });
         return true;
       }
 
       const res = await proxy5stars.renewProxy({ idproxy, ngay: days });
-      await interaction.editReply(
-        `✅ **Đã gửi lệnh gia hạn Proxy ID \`${idproxy}\` thêm \`${days} ngày\`!**\n` +
-        `• Phản hồi: \`${res.comen || 'Thành công'}\`\n` +
-        `• Phí dự kiến: **${proxy5stars.formatVnd(res.phi_du_kien)}**`
-      );
+      await interaction.editReply({
+        content:
+          `✅ **Đã gia hạn Proxy ID \`${idproxy}\` thêm \`${days} ngày\`!**\n` +
+          `• Phản hồi: \`${res.comen || 'Thành công'}\`\n` +
+          `• Phí dự kiến: **${proxy5stars.formatVnd(res.phi_du_kien)}**`,
+        embeds: [],
+        components: []
+      });
       return true;
     }
 
-    // 5. Đổi Proxy mới (doi_proxy) và tự cập nhật vào ProxyManager
+    // 5a. Hỏi xác nhận Đổi Proxy mới
     if (customId.startsWith('p5s_change_')) {
       const targetToken = customId.replace('p5s_change_', '');
+      await sendChangeConfirmation(interaction, targetToken, { useEditReply: true });
+      return true;
+    }
+
+    // 5b. Thực thi Đổi Proxy mới (doi_proxy) và tự cập nhật vào ProxyManager + đồng bộ Worker
+    if (customId.startsWith('p5s_confirm_change_')) {
+      const targetToken = customId.replace('p5s_confirm_change_', '');
       const { idproxy, localProxy, matched } = await resolveProxy5StarsId(targetToken);
 
       if (!idproxy) {
-        await interaction.editReply('❌ Không xác định được `idproxy` trên Proxy5Stars để đổi proxy mới.');
+        await interaction.editReply({
+          content: '❌ Không xác định được `idproxy` trên Proxy5Stars để đổi proxy mới.',
+          embeds: [],
+          components: []
+        });
         return true;
       }
 
@@ -250,11 +565,22 @@ async function handleProxyButtons(interaction) {
 
       let newProxyInfoText = '';
       if (changeRes?.ma_doi) {
-        // Đợi 1.5s rồi lấy thông tin proxy mới theo ma_doi
-        await new Promise(r => setTimeout(r, 1500));
-        const newItems = await proxy5stars.listProxies({ ma_doi: changeRes.ma_doi }).catch(() => []);
-        const newItem = newItems[0];
-        const newStr = proxy5stars.formatProxyStringFrom5Stars(newItem);
+        let newItem = null;
+        let newStr = '';
+        const retryDelays = [1500, 2000, 2500];
+
+        for (const delayMs of retryDelays) {
+          await new Promise(r => setTimeout(r, delayMs));
+          const newItems = await proxy5stars.listProxies({ ma_doi: changeRes.ma_doi }).catch(() => []);
+          if (newItems[0]) {
+            const candidate = proxy5stars.formatProxyStringFrom5Stars(newItems[0]);
+            if (candidate) {
+              newItem = newItems[0];
+              newStr = candidate;
+              break;
+            }
+          }
+        }
 
         if (newStr) {
           const addRes = await proxyManager.addProxies({
@@ -270,22 +596,36 @@ async function handleProxyButtons(interaction) {
           if (localProxy && localProxy.id && (!addedProxy || localProxy.id !== addedProxy.id)) {
             await proxyManager.removeProxy(localProxy.id).catch(() => {});
           }
-          const syncRes = await queueDispatcher.syncAllWorkersProxy('Đổi Proxy mới từ Proxy5Stars');
+          if (newItem?.idproxy) {
+            await proxy5stars.replaceSelectedProxyId(idproxy, newItem.idproxy).catch(() => {});
+          }
+
+          const syncRes = await syncWorkersSafe(queueDispatcher, 'Đổi Proxy mới từ Proxy5Stars');
+          const syncNote = syncRes.missingDispatcher
+            ? '⚠️ Chưa có `queueDispatcher` đang chạy để đồng bộ xuống Worker.'
+            : `• Đã đồng bộ tới **${syncRes.syncedCount}/${syncRes.total}** Worker.`;
+
           newProxyInfoText =
-            `\n• Proxy mới: \`${addedProxy?.maskedUrl || newStr}\`` +
-            `\n• Đã đồng bộ tới **${syncRes.syncedCount}/${syncRes.total}** Worker.`;
+            `\n• Proxy mới (ID \`${newItem?.idproxy || 'N/A'}\`): \`${addedProxy?.maskedUrl || newStr}\` *(đã tự động vào Pool)*` +
+            `\n${syncNote}`;
+        } else {
+          newProxyInfoText =
+            `\n⚠️ Proxy5Stars chưa trả về IP mới ngay sau khi đổi (Mã đổi \`${changeRes.ma_doi}\`). Vui lòng bấm **Chọn Proxy vào Pool** hoặc **Tìm kiếm Proxy** sau vài giây để cập nhật vào Pool.`;
         }
       }
 
-      await interaction.editReply(
-        `✅ **Đã gửi lệnh đổi Proxy mới cho ID \`${idproxy}\`!**\n` +
-        `• Mã đổi: \`${changeRes.ma_doi || 'N/A'}\` | Phí dự kiến: **${proxy5stars.formatVnd(changeRes.phi_du_kien)}**\n` +
-        `• Ghi chú: \`${changeRes.comen || 'Thành công'}\`${newProxyInfoText}`
-      );
+      await interaction.editReply({
+        content:
+          `✅ **Đã hoàn tất đổi Proxy mới cho ID \`${idproxy}\`!**\n` +
+          `• Mã đổi: \`${changeRes.ma_doi || 'N/A'}\` | Phí dự kiến: **${proxy5stars.formatVnd(changeRes.phi_du_kien)}**\n` +
+          `• Ghi chú: \`${changeRes.comen || 'Thành công'}\`${newProxyInfoText}`,
+        embeds: [],
+        components: []
+      });
       return true;
     }
 
-    // 6. Xoay IP ngay (nếu proxy có key_xoay)
+    // 6a. Hỏi xác nhận Xoay IP ngay (nếu proxy có key_xoay)
     if (customId.startsWith('p5s_rotateip_')) {
       const idproxy = customId.replace('p5s_rotateip_', '').trim();
       const list = await proxy5stars.listProxies({ idproxy });
@@ -294,15 +634,67 @@ async function handleProxyButtons(interaction) {
         await interaction.editReply('⚠️ Proxy này không hỗ trợ `key_xoay` để xoay IP tức thì.');
         return true;
       }
+
+      const raw = item.proxy_socks || item.proxy || '';
+      const ipPort = raw ? raw.split(':').slice(0, 2).join(':') : 'N/A';
+
+      const confirmEmbed = new EmbedBuilder()
+        .setTitle('⚡ XÁC NHẬN XOAY IP NGAY')
+        .setColor(0xf59e0b)
+        .setDescription('Xoay IP tức thì sẽ làm ngắt kết nối tạm thời của các bot đang dùng IP này.')
+        .addFields(
+          { name: '🆔 ID Proxy', value: `\`${idproxy}\``, inline: true },
+          { name: '🌐 IP:Port hiện tại', value: `\`${ipPort}\``, inline: true },
+          { name: '📦 Mã đơn', value: `\`${item.ma_don || 'N/A'}\``, inline: true }
+        );
+
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`p5s_confirm_rotateip_${idproxy}`)
+          .setLabel('Xác nhận Xoay IP')
+          .setEmoji('⚡')
+          .setStyle(ButtonStyle.Primary),
+        new ButtonBuilder()
+          .setCustomId('p5s_cancel')
+          .setLabel('Hủy bỏ')
+          .setEmoji('❌')
+          .setStyle(ButtonStyle.Secondary)
+      );
+
+      await interaction.editReply({ embeds: [confirmEmbed], components: [row] });
+      return true;
+    }
+
+    // 6b. Thực thi Xoay IP ngay sau khi Admin xác nhận
+    if (customId.startsWith('p5s_confirm_rotateip_')) {
+      const idproxy = customId.replace('p5s_confirm_rotateip_', '').trim();
+      const list = await proxy5stars.listProxies({ idproxy });
+      const item = list[0];
+      if (!item || !item.key_xoay) {
+        await interaction.editReply({
+          content: '⚠️ Proxy này không hỗ trợ `key_xoay` để xoay IP tức thì.',
+          embeds: [],
+          components: []
+        });
+        return true;
+      }
       const rotRes = await proxy5stars.rotateKeyXoay(item.key_xoay);
-      await interaction.editReply(`⚡ **Đã gửi lệnh xoay IP cho Proxy \`${idproxy}\`:**\n\`\`\`json\n${JSON.stringify(rotRes, null, 2).slice(0, 800)}\n\`\`\``);
+      await interaction.editReply({
+        content: `⚡ **Đã gửi lệnh xoay IP cho Proxy \`${idproxy}\`:**\n\`\`\`json\n${JSON.stringify(rotRes, null, 2).slice(0, 800)}\n\`\`\``,
+        embeds: [],
+        components: []
+      });
       return true;
     }
 
     return false;
   } catch (err) {
     console.error('[ProxyButtonHandler] Lỗi xử lý nút:', err);
-    await interaction.editReply(`❌ **Thao tác thất bại:** ${err.message}`).catch(() => {});
+    await interaction.editReply({
+      content: `❌ **Thao tác thất bại:** ${err.message}`,
+      embeds: [],
+      components: []
+    }).catch(() => {});
     return true;
   }
 }

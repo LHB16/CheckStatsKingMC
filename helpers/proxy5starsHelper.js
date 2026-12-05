@@ -408,10 +408,18 @@ async function buildProxyAlertPayload({
   });
 
   const row2 = new ActionRowBuilder().addComponents(...row2Components);
+  const row3 = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('p5s_search_modal')
+      .setLabel('Tìm & Đổi Proxy')
+      .setEmoji('🔍')
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(!apiKey)
+  );
 
   return {
     embeds: [embed],
-    components: [row1, row2]
+    components: [row1, row2, row3]
   };
 }
 
@@ -452,6 +460,29 @@ async function addSelectedProxyId(idproxy) {
     await saveConfig({ selectedProxyIds: current });
   }
   return current;
+}
+
+async function replaceSelectedProxyId(oldIdproxy, newIdproxy) {
+  await loadConfig();
+  const oldStr = String(oldIdproxy || '').trim();
+  const newStr = String(newIdproxy || '').trim();
+  const current = Array.isArray(cachedConfig.selectedProxyIds) ? cachedConfig.selectedProxyIds.map(String) : [];
+  let changed = false;
+  const next = current.filter(id => {
+    if (oldStr && id === oldStr) {
+      changed = true;
+      return false;
+    }
+    return true;
+  });
+  if (newStr && !next.includes(newStr) && (changed || current.length === 0)) {
+    next.push(newStr);
+    changed = true;
+  }
+  if (changed) {
+    await saveConfig({ selectedProxyIds: next });
+  }
+  return next;
 }
 
 /**
@@ -570,6 +601,7 @@ module.exports = {
   buildProxyAlertPayload,
   sendStickyAdminDm,
   addSelectedProxyId,
+  replaceSelectedProxyId,
   checkAndAutoRenewProxies,
   startAutoRenewMonitor
 };
