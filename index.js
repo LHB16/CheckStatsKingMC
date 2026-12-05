@@ -122,8 +122,8 @@ async function getEffectiveMasterUrl() {
 let Client, GatewayIntentBits, Partials, ActivityType;
 let QueueDispatcher, CommandHandler, handleReportButtons, sendBanAlert, configHelper;
 let handleAiChatMessage, handleMathMessage, isMathExpression, trackerHelper;
-let handleTrackerButtons, buildTrackerOverviewMessage, handlePaginationButtons;
-let getCustomEmoji, handleDashboardRequest, syncDiscordGuilds, renderManager, wispbyteManager, botHostingManager, masterElection, itemHelper, proxyManager, analyticsHelper;
+let handleTrackerButtons, buildTrackerOverviewMessage, handlePaginationButtons, handleProxyButtons;
+let getCustomEmoji, handleDashboardRequest, syncDiscordGuilds, renderManager, wispbyteManager, botHostingManager, masterElection, itemHelper, proxyManager, proxy5stars, analyticsHelper;
 
 if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
   ({ Client, GatewayIntentBits, Partials, ActivityType } = require('discord.js'));
@@ -144,6 +144,8 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
   masterElection = require('./helpers/masterElection');
   itemHelper = require('./helpers/itemHelper');
   proxyManager = require('./helpers/proxyManager');
+  proxy5stars = require('./helpers/proxy5starsHelper');
+  ({ handleProxyButtons } = require('./handlers/proxyButtonHandler'));
   analyticsHelper = require('./helpers/analyticsHelper');
 }
 
@@ -1885,36 +1887,22 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       adminId: ADMIN_ID
     });
 
-    // Đăng ký cảnh báo DM Admin khi ping Proxy lỗi hoặc phục hồi & bật giám sát Proxy định kỳ
+    // Đăng ký cảnh báo Sticky DM Admin (kèm nút Nạp tiền, Gia hạn, Đổi Proxy) khi ping Proxy lỗi hoặc phục hồi
     if (proxyManager) {
       proxyManager.setAlertNotifier(async ({ event, proxy, mode, error, latency, source }) => {
         if (!ADMIN_ID || !client || (BOT_ROLE === 'master' && !masterElection.isLeader)) return;
         try {
-          const adminUser = await client.users.fetch(ADMIN_ID);
-          if (!adminUser) return;
-
-          const proxyLabel = proxy?.label ? `${proxy.label} (\`${proxy.maskedUrl}\`)` : `\`${proxy?.maskedUrl || 'N/A'}\``;
-          const modeLabel = String(mode || 'shared').toUpperCase();
-
-          if (event === 'ping_failed') {
-            await adminUser.send(
-              `🚨 **[CẢNH BÁO PROXY] Ping Proxy không thành công!**\n` +
-              `• **Proxy:** ${proxyLabel}\n` +
-              `• **Chế độ:** \`${modeLabel}\`\n` +
-              `• **Nguồn kiểm tra:** \`${source || 'ping'}\`\n` +
-              `• **Số lần lỗi:** \`${proxy?.failCount || 1}\`\n` +
-              `• **Chi tiết lỗi:** \`${error || 'Không thể kết nối'}\`\n` +
-              `💡 *Dùng \`!proxy test\` để kiểm tra lại hoặc \`!proxy add <proxy_mới>\` để cập nhật.*`
-            );
-          } else if (event === 'recovered') {
-            await adminUser.send(
-              `🟢 **[KHÔI PHỤC PROXY] Proxy đã ping thành công trở lại!**\n` +
-              `• **Proxy:** ${proxyLabel}\n` +
-              `• **Độ trễ:** \`${latency} ms\``
-            );
-          }
+          const payload = await proxy5stars.buildProxyAlertPayload({
+            event,
+            proxy,
+            mode,
+            error,
+            latency,
+            source
+          });
+          await proxy5stars.sendStickyAdminDm(client, ADMIN_ID, payload);
         } catch (dmErr) {
-          console.warn('[ProxyMonitor] Không thể gửi DM cảnh báo Proxy cho Admin:', dmErr.message);
+          console.warn('[ProxyMonitor] Không thể gửi Sticky DM cảnh báo Proxy cho Admin:', dmErr.message);
         }
       });
 
@@ -1949,6 +1937,10 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
     // Xử lý nút báo lỗi Admin
     const isReportHandled = await handleReportButtons(interaction, client);
     if (isReportHandled) return;
+
+    // Xử lý nút bảng điều khiển Proxy5Stars trong DM Admin
+    const isProxyButtonHandled = await handleProxyButtons(interaction);
+    if (isProxyButtonHandled) return;
 
     // Xử lý nút Theo dõi & Xuất biểu đồ số dư
     const isTrackerHandled = await handleTrackerButtons(interaction);
@@ -2196,7 +2188,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
     try {
       if (command === 'help') {
-         await safeSend(message.channel, '**Danh sách lệnh Admin:**\n- `!master [status/switch]`: Xem hoặc chuyển đổi quyền giữa 2 Master (Active / Standby)\n- `!status` hoặc `!workers`: Xem danh sách và trạng thái toàn bộ Workers (Local, Remote Render & Satellite Wispbyte)\n- `!worker <off|on> <stt|tên_worker|all>`: Tắt/Bật kết nối Minecraft Bot vào server (tiến trình Worker vẫn chạy bình thường)\n- `!proxy [list/mode/add/shared/remove/test/rotate/rebalance/help]`: Quản lý Proxy dùng chung hoặc tự phân phối nhiều Proxy cho Workers\n- `!bothost [list/add/deploy/remind/delete]`: Quản lý Worker trên Bot-Hosting.net & tự động gửi link nhắc hạn 8h sáng\n- `!wispbyte [list/add/remove/check]`: Quản lý đa tài khoản Wispbyte & tự động truy cập Client Panel 24h/lần\n- `!restart [keep|rename] [stt|tên_worker|all]`: Khởi động lại Bot (mặc định `keep` giữ nguyên tên; dùng `rename` để random tên + mật khẩu mới cho 1 hoặc tất cả Worker)\n- `!mode` hoặc `!render`: Chuyển đổi chế độ hiển thị danh sách (Text / Image)\n- `!toggle off/on [lời nhắn]`: Bật/tắt việc nhận Slash Commands từ user khác.\n- `!ai off/on [lời nhắn]`: Bật/tắt tính năng trò chuyện AI với người dùng.\n- `!tracker off/on` (hoặc `!track off/on`): Tắt/bật toàn bộ tính năng theo dõi số dư (ẩn nút & dừng lịch)\n- `!tracker [trang]`: Xem danh sách và trạng thái theo dõi số dư định kỳ (phân trang)\n- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n- `!tracker check`: Kích hoạt vòng lặp check bal cho các người chơi ngay lập tức\n- `!thongke [cmd|top|user|today|7d|30d|help]`: Xem thống kê lệnh dùng nhiều nhất, số người dùng & bảng xếp hạng người dùng');
+         await safeSend(message.channel, '**Danh sách lệnh Admin:**\n- `!master [status/switch]`: Xem hoặc chuyển đổi quyền giữa 2 Master (Active / Standby)\n- `!status` hoặc `!workers`: Xem danh sách và trạng thái toàn bộ Workers (Local, Remote Render & Satellite Wispbyte)\n- `!worker <off|on> <stt|tên_worker|all>`: Tắt/Bật kết nối Minecraft Bot vào server (tiến trình Worker vẫn chạy bình thường)\n- `!proxy [list/mode/add/shared/remove/test/rotate/rebalance/help]`: Quản lý Proxy dùng chung hoặc tự phân phối nhiều Proxy cho Workers\n- `!proxy5stars` / `!p5s` / `!admin`: Mở Sticky DM điều khiển Proxy5Stars (số dư, nạp tiền, gia hạn, đổi proxy, đồng bộ)\n- `!bothost [list/add/deploy/remind/delete]`: Quản lý Worker trên Bot-Hosting.net & tự động gửi link nhắc hạn 8h sáng\n- `!wispbyte [list/add/remove/check]`: Quản lý đa tài khoản Wispbyte & tự động truy cập Client Panel 24h/lần\n- `!restart [keep|rename] [stt|tên_worker|all]`: Khởi động lại Bot (mặc định `keep` giữ nguyên tên; dùng `rename` để random tên + mật khẩu mới cho 1 hoặc tất cả Worker)\n- `!mode` hoặc `!render`: Chuyển đổi chế độ hiển thị danh sách (Text / Image)\n- `!toggle off/on [lời nhắn]`: Bật/tắt việc nhận Slash Commands từ user khác.\n- `!ai off/on [lời nhắn]`: Bật/tắt tính năng trò chuyện AI với người dùng.\n- `!tracker off/on` (hoặc `!track off/on`): Tắt/bật toàn bộ tính năng theo dõi số dư (ẩn nút & dừng lịch)\n- `!tracker [trang]`: Xem danh sách và trạng thái theo dõi số dư định kỳ (phân trang)\n- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n- `!tracker check`: Kích hoạt vòng lặp check bal cho các người chơi ngay lập tức\n- `!thongke [cmd|top|user|today|7d|30d|help]`: Xem thống kê lệnh dùng nhiều nhất, số người dùng & bảng xếp hạng người dùng');
       } else if (command === 'proxy' || command === 'proxies') {
          const sub = (args.shift() || 'list').toLowerCase();
          if (sub === 'help') {
@@ -2402,6 +2394,125 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
              txt += `\n💡 *Dùng \`!proxy help\` để xem tất cả lệnh quản lý nhanh.*`;
            }
            return await safeSend(message.channel, txt);
+         }
+      } else if (command === 'proxy5stars' || command === 'p5s' || command === 'admin') {
+         const sub = (args.shift() || 'panel').toLowerCase();
+         if (sub === 'help') {
+           return await safeSend(
+             message.channel,
+             '📖 **Hướng dẫn lệnh `!proxy5stars` (`!p5s` / `!admin`):**\n' +
+             '• `!p5s` hoặc `!admin`: Gửi/cập nhật bảng điều khiển **Sticky DM** (kèm nút Nạp tiền, Gia hạn, Đổi Proxy, Đồng bộ)\n' +
+             '• `!p5s key <api_key>`: Lưu API Key Proxy5Stars vào MongoDB\n' +
+             '• `!p5s sodu` / `!p5s balance`: Xem số dư tài khoản Proxy5Stars\n' +
+             '• `!p5s list`: Xem danh sách đơn proxy đang có trên Proxy5Stars\n' +
+             '• `!p5s sync`: Đồng bộ toàn bộ proxy đang chạy từ Proxy5Stars vào Pool\n' +
+             '• `!p5s giahan <idproxy> [số_ngày]`: Gia hạn proxy\n' +
+             '• `!p5s doi <idproxy> [loại_nhận]`: Đổi proxy mới & tự cập nhật Pool\n' +
+             '• `!p5s mua <loại_proxy> [số_ngày=1] [SOCKS5|HTTP]`: Mua proxy mới & thêm vào Pool'
+           );
+         } else if (sub === 'key' || sub === 'setkey') {
+           const newKey = (args.shift() || '').trim();
+           if (!newKey) {
+             return await safeSend(message.channel, '⚠️ Cú pháp: `!p5s key <api_key_proxy5stars>`');
+           }
+           await proxy5stars.saveConfig({ apiKey: newKey });
+           try {
+             const bal = await proxy5stars.getBalance();
+             return await safeSend(message.channel, `✅ Đã lưu API Key Proxy5Stars thành công! Số dư hiện tại: **${proxy5stars.formatVnd(bal?.so_du)}**`);
+           } catch (err) {
+             return await safeSend(message.channel, `⚠️ Đã lưu API Key nhưng kiểm tra số dư báo lỗi: \`${err.message}\``);
+           }
+         } else if (sub === 'sodu' || sub === 'balance' || sub === 'bal') {
+           try {
+             const bal = await proxy5stars.getBalance();
+             return await safeSend(message.channel, `💰 Số dư tài khoản Proxy5Stars: **${proxy5stars.formatVnd(bal?.so_du)}**`);
+           } catch (err) {
+             return await safeSend(message.channel, `❌ Lỗi kiểm tra số dư: \`${err.message}\``);
+           }
+         } else if (sub === 'list') {
+           try {
+             const list = await proxy5stars.listProxies();
+             if (list.length === 0) {
+               return await safeSend(message.channel, 'ℹ️ Tài khoản Proxy5Stars hiện chưa có proxy nào.');
+             }
+             const lines = list.slice(0, 15).map((item, idx) => {
+               const raw = item.proxy_socks || item.proxy || 'N/A';
+               const ipPort = raw.split(':').slice(0, 2).join(':');
+               return `**${idx + 1}.** ID \`${item.idproxy}\` | Đơn \`${item.ma_don}\` | \`${ipPort}\` (${item.giao_thuc || 'N/A'}) — \`${item.trang_thai}\` (còn \`${item.con_lai_ngay}d\`)`;
+             });
+             return await safeSend(message.channel, `📦 **Danh sách Proxy trên Proxy5Stars (${list.length}):**\n${lines.join('\n')}`);
+           } catch (err) {
+             return await safeSend(message.channel, `❌ Lỗi lấy danh sách: \`${err.message}\``);
+           }
+         } else if (sub === 'sync') {
+           try {
+             const list = await proxy5stars.listProxies();
+             const running = list.filter(p => !p.trang_thai || p.trang_thai === 'dang_chay');
+             const proxyStrings = running.map(p => proxy5stars.formatProxyStringFrom5Stars(p)).filter(Boolean);
+             if (proxyStrings.length === 0) {
+               return await safeSend(message.channel, '⚠️ Không có proxy nào đang chạy (`dang_chay`) để đồng bộ.');
+             }
+             const addRes = await proxyManager.addProxies({ proxies: proxyStrings, label: 'Proxy5Stars' });
+             const syncRes = await queueDispatcher.syncAllWorkersProxy('Đồng bộ từ Proxy5Stars');
+             return await safeSend(
+               message.channel,
+               `✅ Đã đồng bộ **${proxyStrings.length}** proxy từ Proxy5Stars (Thêm mới: **${addRes.addedCount}**, Cập nhật: **${addRes.updatedCount}**).\n📡 Đã đồng bộ tới **${syncRes.syncedCount}/${syncRes.total}** Worker.`
+             );
+           } catch (err) {
+             return await safeSend(message.channel, `❌ Lỗi đồng bộ: \`${err.message}\``);
+           }
+         } else if (sub === 'giahan' || sub === 'renew') {
+           const idproxy = (args.shift() || '').trim();
+           const ngay = parseInt(args.shift() || '1', 10) || 1;
+           if (!idproxy) return await safeSend(message.channel, '⚠️ Cú pháp: `!p5s giahan <idproxy> [số_ngày]`');
+           try {
+             const res = await proxy5stars.renewProxy({ idproxy, ngay });
+             return await safeSend(message.channel, `✅ Đã gia hạn Proxy \`${idproxy}\` thêm **${ngay} ngày**! Phí dự kiến: **${proxy5stars.formatVnd(res.phi_du_kien)}**`);
+           } catch (err) {
+             return await safeSend(message.channel, `❌ Lỗi gia hạn: \`${err.message}\``);
+           }
+         } else if (sub === 'doi' || sub === 'change') {
+           const idproxy = (args.shift() || '').trim();
+           const loai_nhan = (args.shift() || '').trim();
+           if (!idproxy) return await safeSend(message.channel, '⚠️ Cú pháp: `!p5s doi <idproxy> [loại_nhận]`');
+           try {
+             const res = await proxy5stars.changeProxy({ idproxy, loai_nhan });
+             return await safeSend(message.channel, `✅ Đã gửi lệnh đổi Proxy \`${idproxy}\` (Mã đổi: \`${res.ma_doi || 'N/A'}\`, Phí: **${proxy5stars.formatVnd(res.phi_du_kien)}**). Hãy bấm nút **Đồng bộ Pool 5Stars** sau 5-10 giây.`);
+           } catch (err) {
+             return await safeSend(message.channel, `❌ Lỗi đổi proxy: \`${err.message}\``);
+           }
+         } else if (sub === 'mua' || sub === 'buy') {
+           const loai = (args.shift() || 'VIETTEL_PRO').trim().toUpperCase();
+           const ngay = parseInt(args.shift() || '1', 10) || 1;
+           const giao_thuc = (args.shift() || 'SOCKS5').trim().toUpperCase();
+           try {
+             const res = await proxy5stars.buyProxy({ loai, so_luong: 1, ngay, giao_thuc });
+             const boughtList = Array.isArray(res?.proxy) ? res.proxy : [];
+             const strs = boughtList.map(p => proxy5stars.formatProxyStringFrom5Stars(p)).filter(Boolean);
+             if (strs.length > 0) {
+               await proxyManager.addProxies({ proxies: strs, label: `5Stars-${loai}` });
+               await queueDispatcher.syncAllWorkersProxy('Mua Proxy mới từ Proxy5Stars');
+             }
+             return await safeSend(message.channel, `✅ Đã mua **${boughtList.length || 1}** proxy loại \`${loai}\` (${ngay} ngày, ${giao_thuc}) và tự động thêm vào Pool!`);
+           } catch (err) {
+             return await safeSend(message.channel, `❌ Lỗi mua proxy: \`${err.message}\``);
+           }
+         } else {
+           // Mặc định ('panel'): Gửi hoặc làm mới bảng Sticky DM cho Admin
+           const settings = proxyManager.getSettings();
+           const targetProxy = settings.sharedProxyId
+             ? proxyManager.findProxy(settings.sharedProxyId)
+             : (proxyManager.proxies[0] || null);
+           const payload = await proxy5stars.buildProxyAlertPayload({
+             event: 'panel',
+             proxy: targetProxy ? proxyManager.serializeProxySafe(targetProxy) : null,
+             mode: settings.mode
+           });
+           await proxy5stars.sendStickyAdminDm(client, ADMIN_ID, payload);
+           if (message.channel.isDMBased && message.channel.isDMBased()) {
+             return;
+           }
+           return await safeSend(message.channel, '📩 Đã gửi/cập nhật bảng điều khiển **Sticky DM** tới Admin!');
          }
       } else if (command === 'bothost' || command === 'bh') {
          const sub = (args.shift() || 'list').toLowerCase();
