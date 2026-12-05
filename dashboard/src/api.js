@@ -170,5 +170,17 @@ export const api = {
   }),
   resetProxyStatus: (id) => apiFetch(`/api/proxies/${encodeURIComponent(id)}/reset-status`, {
     method: 'POST'
-  })
+  }),
+
+  // Analytics / Thống kê sử dụng Bot
+  getAnalyticsOverview: (range = 'all', days = 14) =>
+    apiFetch(`/api/analytics/overview?range=${encodeURIComponent(range)}&days=${encodeURIComponent(days)}`),
+  getAnalyticsCommands: (range = 'all', limit = 50) =>
+    apiFetch(`/api/analytics/commands?range=${encodeURIComponent(range)}&limit=${encodeURIComponent(limit)}`),
+  getAnalyticsUsers: ({ range = 'all', page = 1, limit = 20, search = '' } = {}) =>
+    apiFetch(
+      `/api/analytics/users?range=${encodeURIComponent(range)}&page=${encodeURIComponent(page)}&limit=${encodeURIComponent(limit)}&search=${encodeURIComponent(search)}`
+    ),
+  getAnalyticsUserDetail: (query, range = 'all') =>
+    apiFetch(`/api/analytics/users/${encodeURIComponent(query)}?range=${encodeURIComponent(range)}`)
 };

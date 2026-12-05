@@ -8,6 +8,7 @@ import ProxiesPage from './pages/ProxiesPage';
 import TrackerPage from './pages/TrackerPage';
 import GuildsPage from './pages/GuildsPage';
 import RenderRotationPage from './pages/RenderRotationPage';
+import AnalyticsPage from './pages/AnalyticsPage';
 import { api, authStorage } from './api';
 
 export default function App() {
@@ -82,6 +83,11 @@ export default function App() {
           title: 'Player Balance Tracker',
           subtitle: 'Theo dõi tài sản và lịch sử số dư người chơi KingMC.vn'
         };
+      case 'analytics':
+        return {
+          title: 'Thống Kê Sử Dụng Bot',
+          subtitle: 'Lệnh dùng nhiều nhất, số người dùng và bảng xếp hạng hoạt động (MongoDB)'
+        };
       case 'guilds':
         return {
           title: 'Máy Chủ Discord',
@@ -105,7 +111,8 @@ export default function App() {
     mongoConnected: overviewData?.mongoConnected,
     queueLength: overviewData?.queue?.length,
     proxyMode: overviewData?.proxies?.mode || 'off',
-    activeProxies: overviewData?.proxies?.active ?? 0
+    activeProxies: overviewData?.proxies?.active ?? 0,
+    analyticsUsers: overviewData?.analytics?.uniqueUsers
   };
 
   return (
@@ -154,6 +161,10 @@ export default function App() {
 
           {activeTab === 'trackers' && (
             <TrackerPage />
+          )}
+
+          {activeTab === 'analytics' && (
+            <AnalyticsPage />
           )}
 
           {activeTab === 'guilds' && (

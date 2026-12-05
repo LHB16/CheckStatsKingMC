@@ -9,7 +9,8 @@ import {
   Radio,
   Layers,
   RotateCcw,
-  Globe
+  Globe,
+  BarChart3
 } from 'lucide-react';
 
 export default function Sidebar({ activeTab, setActiveTab, onLogout, stats = {} }) {
@@ -59,6 +60,13 @@ export default function Sidebar({ activeTab, setActiveTab, onLogout, stats = {} 
       icon: Users,
       badge: stats.totalTrackers !== undefined ? String(stats.totalTrackers) : null,
       badgeColor: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+    },
+    {
+      id: 'analytics',
+      label: 'Thống kê lệnh',
+      icon: BarChart3,
+      badge: stats.analyticsUsers !== undefined ? `${stats.analyticsUsers}u` : null,
+      badgeColor: 'bg-amber-500/10 text-amber-400 border-amber-500/30'
     },
     {
       id: 'guilds',

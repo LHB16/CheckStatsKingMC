@@ -123,7 +123,7 @@ let Client, GatewayIntentBits, Partials, ActivityType;
 let QueueDispatcher, CommandHandler, handleReportButtons, sendBanAlert, configHelper;
 let handleAiChatMessage, handleMathMessage, isMathExpression, trackerHelper;
 let handleTrackerButtons, buildTrackerOverviewMessage, handlePaginationButtons;
-let getCustomEmoji, handleDashboardRequest, syncDiscordGuilds, renderManager, wispbyteManager, botHostingManager, masterElection, itemHelper, proxyManager;
+let getCustomEmoji, handleDashboardRequest, syncDiscordGuilds, renderManager, wispbyteManager, botHostingManager, masterElection, itemHelper, proxyManager, analyticsHelper;
 
 if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
   ({ Client, GatewayIntentBits, Partials, ActivityType } = require('discord.js'));
@@ -144,6 +144,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
   masterElection = require('./helpers/masterElection');
   itemHelper = require('./helpers/itemHelper');
   proxyManager = require('./helpers/proxyManager');
+  analyticsHelper = require('./helpers/analyticsHelper');
 }
 
 // Cấu hình định danh Vệ tinh (Satellite Worker cho Wispbyte)
@@ -2039,7 +2040,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
     // Danh sách lệnh hợp lệ
     const allowedCommands = ['stats', 'order', 'bal', 'ah', 'amethyst', 'online', 'ping', 'help', 'lb', 'donate', 'bounty', 'item', 'math', 'ai', 'chat'];
-    const adminCommands = ['help', 'status', 'worker', 'workers', 'proxy', 'proxies', 'restart', 'mode', 'render', 'toggle', 'ai', 'tracker', 'track', 'theodoi', 'master', 'failover', 'wispbyte', 'bothost', 'bh'];
+    const adminCommands = ['help', 'status', 'worker', 'workers', 'proxy', 'proxies', 'restart', 'mode', 'render', 'toggle', 'ai', 'tracker', 'track', 'theodoi', 'master', 'failover', 'wispbyte', 'bothost', 'bh', 'thongke'];
 
     // 2. Kiểm tra xem có phải lệnh game/người dùng hay không
     // Hỗ trợ: ?stats trong server hoặc stats trong DM
@@ -2149,11 +2150,20 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
         }
       };
 
+      let execSuccess = true;
       try {
         await command.execute(interaction, queueDispatcher);
       } catch (error) {
+        execSuccess = false;
         console.error(`[Discord] Lỗi lệnh text ${commandName}:`, error);
       } finally {
+        analyticsHelper.trackCommandUsage({
+          user: message.author,
+          command: commandName,
+          source: isDirectMessage ? 'dm' : 'prefix',
+          guild: message.guild || null,
+          success: execSuccess
+        });
         commandHandler.finishUserTask(userId);
       }
       return;
@@ -2186,7 +2196,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
     try {
       if (command === 'help') {
-         await safeSend(message.channel, '**Danh sách lệnh Admin:**\n- `!master [status/switch]`: Xem hoặc chuyển đổi quyền giữa 2 Master (Active / Standby)\n- `!status` hoặc `!workers`: Xem danh sách và trạng thái toàn bộ Workers (Local, Remote Render & Satellite Wispbyte)\n- `!worker <off|on> <stt|tên_worker|all>`: Tắt/Bật kết nối Minecraft Bot vào server (tiến trình Worker vẫn chạy bình thường)\n- `!proxy [list/mode/add/shared/remove/test/rotate/rebalance/help]`: Quản lý Proxy dùng chung hoặc tự phân phối nhiều Proxy cho Workers\n- `!bothost [list/add/deploy/remind/delete]`: Quản lý Worker trên Bot-Hosting.net & tự động gửi link nhắc hạn 8h sáng\n- `!wispbyte [list/add/remove/check]`: Quản lý đa tài khoản Wispbyte & tự động truy cập Client Panel 24h/lần\n- `!restart [keep|rename] [stt|tên_worker|all]`: Khởi động lại Bot (mặc định `keep` giữ nguyên tên; dùng `rename` để random tên + mật khẩu mới cho 1 hoặc tất cả Worker)\n- `!mode` hoặc `!render`: Chuyển đổi chế độ hiển thị danh sách (Text / Image)\n- `!toggle off/on [lời nhắn]`: Bật/tắt việc nhận Slash Commands từ user khác.\n- `!ai off/on [lời nhắn]`: Bật/tắt tính năng trò chuyện AI với người dùng.\n- `!tracker off/on` (hoặc `!track off/on`): Tắt/bật toàn bộ tính năng theo dõi số dư (ẩn nút & dừng lịch)\n- `!tracker [trang]`: Xem danh sách và trạng thái theo dõi số dư định kỳ (phân trang)\n- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n- `!tracker check`: Kích hoạt vòng lặp check bal cho các người chơi ngay lập tức');
+         await safeSend(message.channel, '**Danh sách lệnh Admin:**\n- `!master [status/switch]`: Xem hoặc chuyển đổi quyền giữa 2 Master (Active / Standby)\n- `!status` hoặc `!workers`: Xem danh sách và trạng thái toàn bộ Workers (Local, Remote Render & Satellite Wispbyte)\n- `!worker <off|on> <stt|tên_worker|all>`: Tắt/Bật kết nối Minecraft Bot vào server (tiến trình Worker vẫn chạy bình thường)\n- `!proxy [list/mode/add/shared/remove/test/rotate/rebalance/help]`: Quản lý Proxy dùng chung hoặc tự phân phối nhiều Proxy cho Workers\n- `!bothost [list/add/deploy/remind/delete]`: Quản lý Worker trên Bot-Hosting.net & tự động gửi link nhắc hạn 8h sáng\n- `!wispbyte [list/add/remove/check]`: Quản lý đa tài khoản Wispbyte & tự động truy cập Client Panel 24h/lần\n- `!restart [keep|rename] [stt|tên_worker|all]`: Khởi động lại Bot (mặc định `keep` giữ nguyên tên; dùng `rename` để random tên + mật khẩu mới cho 1 hoặc tất cả Worker)\n- `!mode` hoặc `!render`: Chuyển đổi chế độ hiển thị danh sách (Text / Image)\n- `!toggle off/on [lời nhắn]`: Bật/tắt việc nhận Slash Commands từ user khác.\n- `!ai off/on [lời nhắn]`: Bật/tắt tính năng trò chuyện AI với người dùng.\n- `!tracker off/on` (hoặc `!track off/on`): Tắt/bật toàn bộ tính năng theo dõi số dư (ẩn nút & dừng lịch)\n- `!tracker [trang]`: Xem danh sách và trạng thái theo dõi số dư định kỳ (phân trang)\n- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n- `!tracker check`: Kích hoạt vòng lặp check bal cho các người chơi ngay lập tức\n- `!thongke [cmd|top|user|today|7d|30d|help]`: Xem thống kê lệnh dùng nhiều nhất, số người dùng & bảng xếp hạng người dùng');
       } else if (command === 'proxy' || command === 'proxies') {
          const sub = (args.shift() || 'list').toLowerCase();
          if (sub === 'help') {
@@ -2944,6 +2954,9 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
             desc += `💡 *Để chuyển quyền ngay cho Master dự phòng, gõ:* \`!master switch\``;
             await safeSend(message.channel, desc);
          }
+      } else if (command === 'thongke') {
+         const reportText = await analyticsHelper.buildDiscordReport(args);
+         await safeSend(message.channel, reportText);
       }
     } catch (cmdErr) {
       console.error('[Admin-Debug] Lỗi gửi tin nhắn trả lời:', cmdErr);
@@ -2968,6 +2981,13 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       return;
     }
     await handleAiChatMessage(message, promptText);
+    analyticsHelper.trackCommandUsage({
+      user: message.author,
+      command: 'ai',
+      source: isDirectMessage ? 'dm' : 'prefix',
+      guild: message.guild || null,
+      success: true
+    });
     return;
   }
 
@@ -2978,6 +2998,13 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
   if (isMathExplicitCommand) {
     const mathExpression = cleanText.replace(/^\??(math|calc|tinh)\s*/i, '').trim();
     await handleMathMessage(message, mathExpression);
+    analyticsHelper.trackCommandUsage({
+      user: message.author,
+      command: 'math',
+      source: isDirectMessage ? 'dm' : 'prefix',
+      guild: message.guild || null,
+      success: true
+    });
     return;
   }
 
@@ -2994,6 +3021,13 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
   if (mathCandidate && isMathExpression(mathCandidate)) {
     await handleMathMessage(message, mathCandidate);
+    analyticsHelper.trackCommandUsage({
+      user: message.author,
+      command: 'math',
+      source: isDirectMessage ? 'dm' : 'prefix',
+      guild: message.guild || null,
+      success: true
+    });
     return;
   }
   });

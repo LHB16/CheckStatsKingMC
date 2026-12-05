@@ -20,6 +20,7 @@ const wispbyteManager = require('../helpers/wispbyteManager');
 const masterElection = require('../helpers/masterElection');
 const configHelper = require('../helpers/configHelper');
 const proxyManager = require('../helpers/proxyManager');
+const analyticsHelper = require('../helpers/analyticsHelper');
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -242,7 +243,13 @@ async function handleDashboardRequest(req, res, context) {
               total: guildsCount
             },
             proxies: proxyManager.getSummary(),
-            master: await masterElection.getStatus()
+            master: await masterElection.getStatus(),
+            analytics: await analyticsHelper.getOverview('all', 7).then(a => ({
+              totalUses: a.totals?.totalUses || 0,
+              uniqueUsers: a.totals?.uniqueUsers || 0,
+              topCommand: a.topCommand?.command || '',
+              topCommandUses: a.topCommand?.totalUses || 0
+            })).catch(() => ({ totalUses: 0, uniqueUsers: 0, topCommand: '', topCommandUses: 0 }))
           }
         });
       } catch (err) {
@@ -1065,6 +1072,56 @@ async function handleDashboardRequest(req, res, context) {
         } catch (err) {
           return sendJson(res, 400, { success: false, error: err.message });
         }
+      }
+    }
+
+    // ==========================================
+    // 5.5 ANALYTICS / USAGE STATS API ROUTES
+    // ==========================================
+    if (pathname === '/api/analytics/overview' && method === 'GET') {
+      try {
+        const range = parsedUrl.searchParams.get('range') || 'all';
+        const days = parseInt(parsedUrl.searchParams.get('days') || '14', 10) || 14;
+        const data = await analyticsHelper.getOverview(range, days);
+        return sendJson(res, 200, { success: true, data });
+      } catch (err) {
+        return sendJson(res, 500, { success: false, error: err.message });
+      }
+    }
+
+    if (pathname === '/api/analytics/commands' && method === 'GET') {
+      try {
+        const range = parsedUrl.searchParams.get('range') || 'all';
+        const limit = parseInt(parsedUrl.searchParams.get('limit') || '50', 10) || 50;
+        const data = await analyticsHelper.getTopCommands({ range, limit });
+        return sendJson(res, 200, { success: true, data });
+      } catch (err) {
+        return sendJson(res, 500, { success: false, error: err.message });
+      }
+    }
+
+    if (pathname === '/api/analytics/users' && method === 'GET') {
+      try {
+        const range = parsedUrl.searchParams.get('range') || 'all';
+        const page = parseInt(parsedUrl.searchParams.get('page') || '1', 10) || 1;
+        const limit = parseInt(parsedUrl.searchParams.get('limit') || '20', 10) || 20;
+        const search = parsedUrl.searchParams.get('search') || '';
+        const data = await analyticsHelper.getTopUsers({ range, page, limit, search });
+        return sendJson(res, 200, { success: true, data });
+      } catch (err) {
+        return sendJson(res, 500, { success: false, error: err.message });
+      }
+    }
+
+    const analyticsUserMatch = pathname.match(/^\/api\/analytics\/users\/([^/]+)$/);
+    if (analyticsUserMatch && method === 'GET') {
+      try {
+        const query = decodeURIComponent(analyticsUserMatch[1]);
+        const range = parsedUrl.searchParams.get('range') || 'all';
+        const data = await analyticsHelper.getUserStats(query, range);
+        return sendJson(res, 200, { success: true, data });
+      } catch (err) {
+        return sendJson(res, 500, { success: false, error: err.message });
       }
     }
 

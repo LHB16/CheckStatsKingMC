@@ -103,6 +103,9 @@ let BotHostingAccountModel = null;
 let SystemConfigModel = null;
 let ItemWorthModel = null;
 let ProxyModel = null;
+let CommandStatModel = null;
+let UserCommandStatModel = null;
+let DailyCommandStatModel = null;
 
 // Khởi tạo Wispbyte Account Schema (Lưu trữ nhiều tài khoản Wispbyte để tự động gia hạn 14 ngày / 24h)
 function setupWispbyteAccountModel() {
@@ -300,6 +303,105 @@ function getProxyModel() {
   return setupProxyModel();
 }
 
+// Khởi tạo CommandStat Schema (Tổng hợp số lượt dùng theo từng lệnh)
+function setupCommandStatModel() {
+  if (CommandStatModel) return CommandStatModel;
+
+  const CommandStatSchema = new mongoose.Schema({
+    command: { type: String, required: true, unique: true, index: true },
+    totalUses: { type: Number, default: 0, index: -1 },
+    slashUses: { type: Number, default: 0 },
+    prefixUses: { type: Number, default: 0 },
+    dmUses: { type: Number, default: 0 },
+    successUses: { type: Number, default: 0 },
+    errorUses: { type: Number, default: 0 },
+    lastUsedAt: { type: Date, default: null }
+  }, {
+    timestamps: true
+  });
+
+  CommandStatModel = mongoose.models.CommandStat || mongoose.model('CommandStat', CommandStatSchema);
+  return CommandStatModel;
+}
+
+function getCommandStatModel() {
+  return setupCommandStatModel();
+}
+
+// Khởi tạo UserCommandStat Schema (Thống kê tổng hợp & xếp hạng theo người dùng)
+function setupUserCommandStatModel() {
+  if (UserCommandStatModel) return UserCommandStatModel;
+
+  const UserCommandStatSchema = new mongoose.Schema({
+    userId: { type: String, required: true, unique: true, index: true },
+    username: { type: String, default: '', index: true },
+    displayName: { type: String, default: '' },
+    avatarUrl: { type: String, default: '' },
+    totalUses: { type: Number, default: 0, index: -1 },
+    slashUses: { type: Number, default: 0 },
+    prefixUses: { type: Number, default: 0 },
+    dmUses: { type: Number, default: 0 },
+    aiUses: { type: Number, default: 0 },
+    successUses: { type: Number, default: 0 },
+    errorUses: { type: Number, default: 0 },
+    commandCounts: { type: mongoose.Schema.Types.Mixed, default: {} },
+    lastCommand: { type: String, default: '' },
+    lastSource: { type: String, default: '' },
+    lastGuildId: { type: String, default: '' },
+    lastGuildName: { type: String, default: '' },
+    firstUsedAt: { type: Date, default: Date.now },
+    lastUsedAt: { type: Date, default: null, index: -1 }
+  }, {
+    timestamps: true
+  });
+
+  UserCommandStatModel = mongoose.models.UserCommandStat || mongoose.model('UserCommandStat', UserCommandStatSchema);
+  return UserCommandStatModel;
+}
+
+function getUserCommandStatModel() {
+  return setupUserCommandStatModel();
+}
+
+// Khởi tạo DailyCommandStat Schema (Thống kê chi tiết theo ngày để lọc Today / 7d / 30d & vẽ biểu đồ)
+function setupDailyCommandStatModel() {
+  if (DailyCommandStatModel) return DailyCommandStatModel;
+
+  const DailyCommandStatSchema = new mongoose.Schema({
+    dateKey: { type: String, required: true, index: true },
+    userId: { type: String, required: true, index: true },
+    username: { type: String, default: '' },
+    displayName: { type: String, default: '' },
+    avatarUrl: { type: String, default: '' },
+    command: { type: String, required: true, index: true },
+    source: {
+      type: String,
+      enum: ['slash', 'prefix', 'dm'],
+      default: 'slash'
+    },
+    count: { type: Number, default: 0 },
+    successCount: { type: Number, default: 0 },
+    errorCount: { type: Number, default: 0 },
+    lastUsedAt: { type: Date, default: null }
+  }, {
+    timestamps: true
+  });
+
+  DailyCommandStatSchema.index(
+    { dateKey: 1, userId: 1, command: 1, source: 1 },
+    { unique: true }
+  );
+  DailyCommandStatSchema.index({ dateKey: 1, command: 1 });
+  DailyCommandStatSchema.index({ dateKey: 1, userId: 1 });
+
+  DailyCommandStatModel = mongoose.models.DailyCommandStat || mongoose.model('DailyCommandStat', DailyCommandStatSchema);
+  return DailyCommandStatModel;
+}
+
+function getDailyCommandStatModel() {
+  return setupDailyCommandStatModel();
+}
+
 function getLeaderboardModel() {
   return setupLeaderboardModel();
 }
@@ -339,6 +441,10 @@ async function connectMongo() {
     setupBotHostingAccountModel();
     setupSystemConfigModel();
     setupItemWorthModel();
+    setupProxyModel();
+    setupCommandStatModel();
+    setupUserCommandStatModel();
+    setupDailyCommandStatModel();
     return true;
   }
 
@@ -366,6 +472,10 @@ async function connectMongo() {
         setupBotHostingAccountModel();
         setupSystemConfigModel();
         setupItemWorthModel();
+        setupProxyModel();
+        setupCommandStatModel();
+        setupUserCommandStatModel();
+        setupDailyCommandStatModel();
         console.log('✅ [MongoHelper] Kết nối MongoDB Atlas THÀNH CÔNG!');
       }
       return isConnected;
@@ -837,6 +947,9 @@ module.exports = {
   getLeaderboardModel,
   getItemWorthModel,
   getProxyModel,
+  getCommandStatModel,
+  getUserCommandStatModel,
+  getDailyCommandStatModel,
   getRenderAccountModel,
   getWispbyteAccountModel,
   getBotHostingAccountModel,
@@ -847,6 +960,9 @@ module.exports = {
   setupLeaderboardModel,
   setupItemWorthModel,
   setupProxyModel,
+  setupCommandStatModel,
+  setupUserCommandStatModel,
+  setupDailyCommandStatModel,
   setupRenderAccountModel,
   setupWispbyteAccountModel,
   setupBotHostingAccountModel,

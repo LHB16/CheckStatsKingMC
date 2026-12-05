@@ -5,6 +5,7 @@
 const fs = require('fs');
 const path = require('path');
 const { REST, Routes, Collection } = require('discord.js');
+const analyticsHelper = require('../helpers/analyticsHelper');
 
 class CommandHandler {
   constructor(client, queueDispatcher) {
@@ -111,9 +112,11 @@ class CommandHandler {
       return interaction.reply({ content: spamCheck.message, ephemeral: true });
     }
 
+    let execSuccess = true;
     try {
       await command.execute(interaction, this.queueDispatcher);
     } catch (error) {
+      execSuccess = false;
       console.error(`[CommandHandler] Lỗi khi thực thi lệnh /${interaction.commandName}:`, error);
       const replyPayload = {
         content: `❌ Đã xảy ra lỗi hệ thống khi thực hiện lệnh: \`${error.message}\``,
@@ -126,6 +129,13 @@ class CommandHandler {
         await interaction.reply(replyPayload);
       }
     } finally {
+      analyticsHelper.trackCommandUsage({
+        user: interaction.user,
+        command: interaction.commandName,
+        source: 'slash',
+        guild: interaction.guild || null,
+        success: execSuccess
+      });
       this.finishUserTask(userId);
     }
   }
