@@ -1909,6 +1909,12 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       proxyManager.startHealthMonitor({
         shouldRun: () => (BOT_ROLE !== 'master' || masterElection.isLeader) && isDiscordClientReady
       });
+
+      proxy5stars.startAutoRenewMonitor({
+        discordClient: client,
+        adminId: ADMIN_ID,
+        shouldRun: () => (BOT_ROLE !== 'master' || masterElection.isLeader) && isDiscordClientReady
+      });
     }
   });
 
@@ -2405,7 +2411,9 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
              '• `!p5s key <api_key>`: Lưu API Key Proxy5Stars vào MongoDB\n' +
              '• `!p5s sodu` / `!p5s balance`: Xem số dư tài khoản Proxy5Stars\n' +
              '• `!p5s list`: Xem danh sách đơn proxy đang có trên Proxy5Stars\n' +
-             '• `!p5s sync`: Đồng bộ toàn bộ proxy đang chạy từ Proxy5Stars vào Pool\n' +
+             '• `!p5s chon <idproxy>`: Chỉ thêm đúng proxy đã chọn vào Pool (giữ nguyên proxy cũ)\n' +
+             '• `!p5s autorenew <on|off>`: Bật/tắt tự động gia hạn (+1 ngày) cho các proxy đã chọn\n' +
+             '• `!p5s sync`: Cập nhật lại các proxy đã chọn từ Proxy5Stars vào Pool\n' +
              '• `!p5s giahan <idproxy> [số_ngày]`: Gia hạn proxy\n' +
              '• `!p5s doi <idproxy> [loại_nhận]`: Đổi proxy mới & tự cập nhật Pool\n' +
              '• `!p5s mua <loại_proxy> [số_ngày=1] [SOCKS5|HTTP]`: Mua proxy mới & thêm vào Pool'
@@ -2444,19 +2452,64 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
            } catch (err) {
              return await safeSend(message.channel, `❌ Lỗi lấy danh sách: \`${err.message}\``);
            }
-         } else if (sub === 'sync') {
+         } else if (sub === 'chon' || sub === 'select') {
+           const idproxy = (args.shift() || '').trim();
+           if (!idproxy) {
+             return await safeSend(message.channel, '⚠️ Cú pháp: `!p5s chon <idproxy>` (xem ID bằng `!p5s list` hoặc bấm nút **Chọn Proxy vào Pool** trên Sticky DM)');
+           }
            try {
-             const list = await proxy5stars.listProxies();
-             const running = list.filter(p => !p.trang_thai || p.trang_thai === 'dang_chay');
-             const proxyStrings = running.map(p => proxy5stars.formatProxyStringFrom5Stars(p)).filter(Boolean);
-             if (proxyStrings.length === 0) {
-               return await safeSend(message.channel, '⚠️ Không có proxy nào đang chạy (`dang_chay`) để đồng bộ.');
+             const list = await proxy5stars.listProxies({ idproxy });
+             const item = list[0];
+             if (!item) {
+               return await safeSend(message.channel, `❌ Không tìm thấy Proxy ID \`${idproxy}\` trong tài khoản Proxy5Stars.`);
              }
-             const addRes = await proxyManager.addProxies({ proxies: proxyStrings, label: 'Proxy5Stars' });
-             const syncRes = await queueDispatcher.syncAllWorkersProxy('Đồng bộ từ Proxy5Stars');
+             const formatted = proxy5stars.formatProxyStringFrom5Stars(item);
+             if (!formatted) {
+               return await safeSend(message.channel, `❌ Không thể định dạng proxy \`${idproxy}\`.`);
+             }
+             await proxy5stars.addSelectedProxyId(item.idproxy);
+             const addRes = await proxyManager.addProxies({ proxies: [formatted], label: 'Proxy5Stars' });
+             const syncRes = await queueDispatcher.syncAllWorkersProxy(`Chọn Proxy ${idproxy} từ Proxy5Stars`);
              return await safeSend(
                message.channel,
-               `✅ Đã đồng bộ **${proxyStrings.length}** proxy từ Proxy5Stars (Thêm mới: **${addRes.addedCount}**, Cập nhật: **${addRes.updatedCount}**).\n📡 Đã đồng bộ tới **${syncRes.syncedCount}/${syncRes.total}** Worker.`
+               `✅ Đã thêm Proxy \`${item.idproxy}\` (${item.san_pham || item.nhom}) vào Pool (giữ nguyên proxy cũ)!\n` +
+               `• Thêm mới: **${addRes.addedCount}** | Cập nhật: **${addRes.updatedCount}**\n` +
+               `• Đã đồng bộ tới **${syncRes.syncedCount}/${syncRes.total}** Worker.`
+             );
+           } catch (err) {
+             return await safeSend(message.channel, `❌ Lỗi chọn proxy: \`${err.message}\``);
+           }
+         } else if (sub === 'autorenew' || sub === 'tudonggiahan') {
+           const stateArg = (args.shift() || '').trim().toLowerCase();
+           const cfg = await proxy5stars.loadConfig();
+           let nextState = !cfg.autoRenewEnabled;
+           if (stateArg === 'on' || stateArg === 'bat' || stateArg === '1') nextState = true;
+           else if (stateArg === 'off' || stateArg === 'tat' || stateArg === '0') nextState = false;
+           await proxy5stars.saveConfig({ autoRenewEnabled: nextState });
+           return await safeSend(
+             message.channel,
+             nextState
+               ? `🟢 Đã **BẬT** tự động gia hạn (+1 ngày) phía Bot cho \`${(cfg.selectedProxyIds || []).length}\` proxy đã chọn.`
+               : '⚪ Đã **TẮT** tự động gia hạn phía Bot.'
+           );
+         } else if (sub === 'sync') {
+           try {
+             const cfg = await proxy5stars.loadConfig();
+             const selectedIds = Array.isArray(cfg.selectedProxyIds) ? cfg.selectedProxyIds.map(String) : [];
+             if (selectedIds.length === 0) {
+               return await safeSend(message.channel, '⚠️ Chưa có proxy nào được chọn! Hãy dùng `!p5s chon <idproxy>` hoặc bấm nút **Chọn Proxy vào Pool** trên Sticky DM.');
+             }
+             const list = await proxy5stars.listProxies();
+             const matched = list.filter(p => selectedIds.includes(String(p.idproxy)) && (!p.trang_thai || p.trang_thai === 'dang_chay'));
+             const proxyStrings = matched.map(p => proxy5stars.formatProxyStringFrom5Stars(p)).filter(Boolean);
+             if (proxyStrings.length === 0) {
+               return await safeSend(message.channel, '⚠️ Không tìm thấy proxy đã chọn nào đang chạy (`dang_chay`) để đồng bộ.');
+             }
+             const addRes = await proxyManager.addProxies({ proxies: proxyStrings, label: 'Proxy5Stars' });
+             const syncRes = await queueDispatcher.syncAllWorkersProxy('Đồng bộ Proxy đã chọn từ Proxy5Stars');
+             return await safeSend(
+               message.channel,
+               `✅ Đã đồng bộ **${proxyStrings.length}** proxy đã chọn từ Proxy5Stars (Thêm mới: **${addRes.addedCount}**, Cập nhật: **${addRes.updatedCount}**).\n📡 Đã đồng bộ tới **${syncRes.syncedCount}/${syncRes.total}** Worker.`
              );
            } catch (err) {
              return await safeSend(message.channel, `❌ Lỗi đồng bộ: \`${err.message}\``);

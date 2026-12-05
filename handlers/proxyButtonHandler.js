@@ -2,7 +2,7 @@
  * handlers/proxyButtonHandler.js - Xử lý tương tác nút bấm Proxy5Stars trong DM Admin
  */
 
-const { EmbedBuilder } = require('discord.js');
+const { EmbedBuilder, ActionRowBuilder, StringSelectMenuBuilder } = require('discord.js');
 const proxy5stars = require('../helpers/proxy5starsHelper');
 const proxyManager = require('../helpers/proxyManager');
 const queueDispatcher = require('../queue-dispatcher');
@@ -36,7 +36,10 @@ async function resolveProxy5StarsId(targetToken) {
  * @returns {Promise<boolean>}
  */
 async function handleProxyButtons(interaction) {
-  if (!interaction.isButton()) return false;
+  const isBtn = interaction.isButton && interaction.isButton();
+  const isSelect = interaction.isStringSelectMenu && interaction.isStringSelectMenu();
+  if (!isBtn && !isSelect) return false;
+
   const { customId } = interaction;
   if (!customId.startsWith('p5s_')) return false;
 
@@ -52,6 +55,45 @@ async function handleProxyButtons(interaction) {
   await interaction.deferReply({ ephemeral: true });
 
   try {
+    // 0. Xử lý khi Admin chọn Proxy từ Dropdown Menu (chỉ thêm đúng proxy đã chọn vào Pool)
+    if (isSelect && customId === 'p5s_pick_proxy') {
+      const selectedIds = interaction.values || [];
+      if (selectedIds.length === 0) {
+        await interaction.editReply('⚠️ Bạn chưa chọn proxy nào.');
+        return true;
+      }
+
+      const allList = await proxy5stars.listProxies();
+      const chosenItems = allList.filter(item => selectedIds.includes(String(item.idproxy)));
+      const proxyStrings = [];
+
+      for (const item of chosenItems) {
+        const formatted = proxy5stars.formatProxyStringFrom5Stars(item);
+        if (formatted) {
+          proxyStrings.push(formatted);
+          await proxy5stars.addSelectedProxyId(item.idproxy);
+        }
+      }
+
+      if (proxyStrings.length === 0) {
+        await interaction.editReply('❌ Không thể định dạng proxy đã chọn để thêm vào Pool.');
+        return true;
+      }
+
+      const addRes = await proxyManager.addProxies({
+        proxies: proxyStrings,
+        label: 'Proxy5Stars'
+      });
+      const syncRes = await queueDispatcher.syncAllWorkersProxy('Thêm Proxy đã chọn từ Proxy5Stars');
+
+      await interaction.editReply(
+        `✅ **Đã thêm ${proxyStrings.length} Proxy bạn chọn vào Pool (giữ nguyên các proxy cũ):**\n` +
+        `• ID đã chọn: ${chosenItems.map(i => `\`${i.idproxy}\``).join(', ')}\n` +
+        `• Thêm mới: **${addRes.addedCount}** | Cập nhật: **${addRes.updatedCount}**\n` +
+        `• Đã đồng bộ tới **${syncRes.syncedCount}/${syncRes.total}** Worker.`
+      );
+      return true;
+    }
     // 1. Kiểm tra số dư & danh sách đơn hàng Proxy5Stars
     if (customId === 'p5s_status') {
       const [balRes, list] = await Promise.all([
@@ -83,29 +125,64 @@ async function handleProxyButtons(interaction) {
       return true;
     }
 
-    // 2. Đồng bộ toàn bộ Proxy đang chạy từ Proxy5Stars vào ProxyManager
-    if (customId === 'p5s_sync') {
+    // 2. Mở Dropdown chọn Proxy cụ thể từ Proxy5Stars để thêm vào Pool
+    if (customId === 'p5s_select_menu') {
       const list = await proxy5stars.listProxies();
       const running = list.filter(p => !p.trang_thai || p.trang_thai === 'dang_chay');
-      const proxyStrings = running
-        .map(p => proxy5stars.formatProxyStringFrom5Stars(p))
-        .filter(Boolean);
-
-      if (proxyStrings.length === 0) {
-        await interaction.editReply('⚠️ Không tìm thấy proxy nào đang hoạt động (`dang_chay`) trên Proxy5Stars để đồng bộ.');
+      if (running.length === 0) {
+        await interaction.editReply('⚠️ Không tìm thấy proxy nào đang hoạt động (`dang_chay`) trên Proxy5Stars.');
         return true;
       }
 
-      const addRes = await proxyManager.addProxies({
-        proxies: proxyStrings,
-        label: 'Proxy5Stars'
+      const options = running.slice(0, 25).map(item => {
+        const raw = item.proxy_socks || item.proxy || 'N/A';
+        const ipPort = raw.split(':').slice(0, 2).join(':');
+        return {
+          label: `${ipPort} (${item.giao_thuc || 'N/A'}) — ID ${item.idproxy}`.slice(0, 100),
+          description: `Đơn ${item.ma_don} | ${item.san_pham || item.nhom} | Còn ${item.con_lai_ngay} ngày`.slice(0, 100),
+          value: String(item.idproxy)
+        };
       });
-      const syncRes = await queueDispatcher.syncAllWorkersProxy('Đồng bộ từ Proxy5Stars');
+
+      const selectMenu = new StringSelectMenuBuilder()
+        .setCustomId('p5s_pick_proxy')
+        .setPlaceholder('Chọn 1 hoặc nhiều Proxy muốn thêm vào Pool...')
+        .setMinValues(1)
+        .setMaxValues(Math.min(options.length, 25))
+        .addOptions(options);
+
+      const row = new ActionRowBuilder().addComponents(selectMenu);
+      await interaction.editReply({
+        content: '📥 **Chọn Proxy từ tài khoản Proxy5Stars** (chỉ các proxy bạn chọn mới được thêm vào Pool hiện tại):',
+        components: [row]
+      });
+      return true;
+    }
+
+    // 2b. Bật / Tắt Tự động gia hạn phía Bot
+    if (customId === 'p5s_autorenew_toggle') {
+      const cfg = await proxy5stars.loadConfig();
+      const nextState = !cfg.autoRenewEnabled;
+      await proxy5stars.saveConfig({ autoRenewEnabled: nextState });
+
+      // Cập nhật lại bảng Sticky DM hiện tại nếu có thể
+      try {
+        const settings = proxyManager.getSettings();
+        const targetProxy = settings.sharedProxyId
+          ? proxyManager.findProxy(settings.sharedProxyId)
+          : (proxyManager.proxies[0] || null);
+        const payload = await proxy5stars.buildProxyAlertPayload({
+          event: 'panel',
+          proxy: targetProxy ? proxyManager.serializeProxySafe(targetProxy) : null,
+          mode: settings.mode
+        });
+        await interaction.message.edit(payload).catch(() => {});
+      } catch (_) {}
 
       await interaction.editReply(
-        `✅ **Đã đồng bộ Proxy5Stars vào Pool thành công!**\n` +
-        `• Thêm mới: **${addRes.addedCount}** | Cập nhật: **${addRes.updatedCount}**\n` +
-        `• Đã đồng bộ tới **${syncRes.syncedCount}/${syncRes.total}** Worker.`
+        nextState
+          ? `🟢 Đã **BẬT** tự động gia hạn (+1 ngày) cho \`${(cfg.selectedProxyIds || []).length}\` proxy đã chọn khi sắp hết hạn (≤ ${cfg.autoRenewThresholdHours || 6} giờ).`
+          : '⚪ Đã **TẮT** tự động gia hạn phía Bot.'
       );
       return true;
     }

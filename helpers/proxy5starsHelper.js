@@ -28,7 +28,11 @@ const DEFAULT_CONFIG = {
   defaultLoaiProxy: 'VIETTEL_PRO',
   defaultGiaoThuc: 'SOCKS5',
   lastAlertMessageId: '',
-  topupUrl: PANEL_BASE_URL
+  topupUrl: PANEL_BASE_URL,
+  selectedProxyIds: [],
+  autoRenewEnabled: false,
+  autoRenewThresholdHours: 6,
+  lastAutoRenewAt: {}
 };
 
 let cachedConfig = { ...DEFAULT_CONFIG };
@@ -374,10 +378,16 @@ async function buildProxyAlertPayload({
       .setEmoji('🩺')
       .setStyle(ButtonStyle.Secondary),
     new ButtonBuilder()
-      .setCustomId('p5s_sync')
-      .setLabel('Đồng bộ Pool 5Stars')
+      .setCustomId('p5s_select_menu')
+      .setLabel('Chọn Proxy vào Pool')
       .setEmoji('📥')
-      .setStyle(ButtonStyle.Secondary)
+      .setStyle(ButtonStyle.Primary)
+      .setDisabled(!apiKey),
+    new ButtonBuilder()
+      .setCustomId('p5s_autorenew_toggle')
+      .setLabel(cachedConfig.autoRenewEnabled ? 'Tự gia hạn: BẬT' : 'Tự gia hạn: TẮT')
+      .setEmoji('🔁')
+      .setStyle(cachedConfig.autoRenewEnabled ? ButtonStyle.Success : ButtonStyle.Secondary)
       .setDisabled(!apiKey)
   ];
 
@@ -390,6 +400,12 @@ async function buildProxyAlertPayload({
         .setStyle(ButtonStyle.Primary)
     );
   }
+
+  embed.addFields({
+    name: '🔁 Gia hạn tự động (Bot)',
+    value: `${cachedConfig.autoRenewEnabled ? '🟢 **ĐANG BẬT**' : '⚪ **ĐANG TẮT**'} (Áp dụng cho \`${(cachedConfig.selectedProxyIds || []).length}\` proxy đã chọn)`,
+    inline: false
+  });
 
   const row2 = new ActionRowBuilder().addComponents(...row2Components);
 
@@ -426,6 +442,114 @@ async function sendStickyAdminDm(discordClient, adminId, payload) {
   return sentMsg;
 }
 
+async function addSelectedProxyId(idproxy) {
+  await loadConfig();
+  const idStr = String(idproxy || '').trim();
+  if (!idStr) return cachedConfig.selectedProxyIds || [];
+  const current = Array.isArray(cachedConfig.selectedProxyIds) ? cachedConfig.selectedProxyIds.map(String) : [];
+  if (!current.includes(idStr)) {
+    current.push(idStr);
+    await saveConfig({ selectedProxyIds: current });
+  }
+  return current;
+}
+
+/**
+ * Parse thời gian het_han dạng "YYYY-MM-DD HH:mm:ss" (giờ VN UTC+7) sang epoch ms
+ */
+function parseExpireTimeVn(hetHanStr) {
+  if (!hetHanStr || typeof hetHanStr !== 'string') return null;
+  const trimmed = hetHanStr.trim().replace(' ', 'T');
+  const ts = Date.parse(`${trimmed}+07:00`);
+  return Number.isFinite(ts) ? ts : null;
+}
+
+let autoRenewTimer = null;
+let autoRenewInitialTimer = null;
+
+/**
+ * Kiểm tra các Proxy đã chọn và tự động gia hạn (+1 ngày) nếu sắp hết hạn
+ */
+async function checkAndAutoRenewProxies({ discordClient = null, adminId = '' } = {}) {
+  await loadConfig();
+  if (!cachedConfig.autoRenewEnabled) return { checked: 0, renewed: 0 };
+  const selectedIds = Array.isArray(cachedConfig.selectedProxyIds) ? cachedConfig.selectedProxyIds.map(String) : [];
+  if (selectedIds.length === 0) return { checked: 0, renewed: 0 };
+
+  const apiKey = await getApiKey();
+  if (!apiKey) return { checked: 0, renewed: 0 };
+
+  let list = [];
+  try {
+    list = await listProxies();
+  } catch (err) {
+    console.warn('[Proxy5Stars-AutoRenew] Không thể lấy danh sách proxy:', err.message);
+    return { checked: 0, renewed: 0, error: err.message };
+  }
+
+  const thresholdMs = (Number(cachedConfig.autoRenewThresholdHours) || 6) * 3600 * 1000;
+  const now = Date.now();
+  const lastRenewMap = { ...(cachedConfig.lastAutoRenewAt || {}) };
+  let renewedCount = 0;
+
+  for (const item of list) {
+    const idStr = String(item.idproxy || '');
+    if (!selectedIds.includes(idStr)) continue;
+
+    const expireTs = parseExpireTimeVn(item.het_han);
+    const remainingDays = Number(item.con_lai_ngay);
+    const isExpiringSoon = expireTs !== null
+      ? (expireTs - now <= thresholdMs)
+      : (Number.isFinite(remainingDays) && remainingDays <= 0);
+
+    if (!isExpiringSoon) continue;
+
+    // Tránh gia hạn trùng trong vòng 12 giờ
+    const lastRenewed = Number(lastRenewMap[idStr] || 0);
+    if (now - lastRenewed < 12 * 3600 * 1000) continue;
+
+    try {
+      const res = await renewProxy({ idproxy: idStr, ngay: 1 });
+      lastRenewMap[idStr] = now;
+      await saveConfig({ lastAutoRenewAt: lastRenewMap });
+      renewedCount++;
+
+      if (discordClient && adminId) {
+        const payload = await buildProxyAlertPayload({ event: 'panel' });
+        payload.content = `🔁 **[TỰ ĐỘNG GIA HẠN THÀNH CÔNG]** Proxy ID \`${idStr}\` (Đơn \`${item.ma_don}\`) đã được gia hạn thêm **1 ngày** (Phí dự kiến: **${formatVnd(res.phi_du_kien)}**).`;
+        await sendStickyAdminDm(discordClient, adminId, payload).catch(() => {});
+      }
+    } catch (err) {
+      console.warn(`[Proxy5Stars-AutoRenew] Lỗi gia hạn Proxy ${idStr}:`, err.message);
+      if (discordClient && adminId) {
+        const payload = await buildProxyAlertPayload({ event: 'panel' });
+        payload.content = `⚠️ **[TỰ ĐỘNG GIA HẠN THẤT BẠI]** Proxy ID \`${idStr}\`: \`${err.message}\` — Vui lòng kiểm tra số dư hoặc nạp thêm tiền.`;
+        await sendStickyAdminDm(discordClient, adminId, payload).catch(() => {});
+      }
+    }
+  }
+
+  return { checked: selectedIds.length, renewed: renewedCount };
+}
+
+function startAutoRenewMonitor({ discordClient = null, adminId = '', shouldRun = () => true } = {}) {
+  if (autoRenewTimer) clearInterval(autoRenewTimer);
+  if (autoRenewInitialTimer) clearTimeout(autoRenewInitialTimer);
+
+  const runCheck = async () => {
+    if (!shouldRun()) return;
+    await checkAndAutoRenewProxies({ discordClient, adminId }).catch(e => {
+      console.warn('[Proxy5Stars-AutoRenew] Lỗi kiểm tra định kỳ:', e.message);
+    });
+  };
+
+  autoRenewInitialTimer = setTimeout(runCheck, 60 * 1000);
+  if (autoRenewInitialTimer.unref) autoRenewInitialTimer.unref();
+
+  autoRenewTimer = setInterval(runCheck, 30 * 60 * 1000);
+  if (autoRenewTimer.unref) autoRenewTimer.unref();
+}
+
 module.exports = {
   loadConfig,
   saveConfig,
@@ -444,5 +568,8 @@ module.exports = {
   formatProxyStringFrom5Stars,
   findMatchingProxy5Stars,
   buildProxyAlertPayload,
-  sendStickyAdminDm
+  sendStickyAdminDm,
+  addSelectedProxyId,
+  checkAndAutoRenewProxies,
+  startAutoRenewMonitor
 };
