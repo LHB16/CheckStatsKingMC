@@ -205,6 +205,61 @@ async function sendChangeConfirmation(interaction, targetToken, { useEditReply =
   }
 }
 
+const STATUS_PAGE_SIZE = 10;
+
+function buildStatusPagePayload(balRes, list, requestedPage = 1) {
+  const totalPages = Math.max(1, Math.ceil(list.length / STATUS_PAGE_SIZE));
+  const page = Math.min(Math.max(1, Number(requestedPage) || 1), totalPages);
+  const startIdx = (page - 1) * STATUS_PAGE_SIZE;
+  const pageItems = list.slice(startIdx, startIdx + STATUS_PAGE_SIZE);
+
+  const lines = pageItems.map((item, idx) => {
+    const { ipPort, tag } = getPoolStatusFor5StarsItem(item);
+    return `**#${startIdx + idx + 1}** ${tag} | ID \`${item.idproxy}\` | Đơn \`${item.ma_don}\` | \`${ipPort || 'N/A'}\` (${item.giao_thuc || 'N/A'}) — \`${item.trang_thai}\` (còn \`${item.con_lai_ngay}d\`)`;
+  });
+
+  const header = `💰 **Số dư hiện tại:** ${proxy5stars.formatVnd(balRes?.so_du)} | 📦 **Tổng số Proxy:** \`${list.length}\``;
+  const listText = lines.length > 0 ? lines.join('\n') : '*Không có proxy nào trong tài khoản.*';
+  let description = `${header}\n\n📋 **Danh sách đơn hàng (Trang ${page}/${totalPages}):**\n${listText}`;
+  if (description.length > 4000) {
+    description = `${description.slice(0, 3980)}\n...`;
+  }
+
+  const embed = new EmbedBuilder()
+    .setTitle('📊 TÀI KHOẢN PROXY5STARS')
+    .setColor(0x3b82f6)
+    .setDescription(description)
+    .setFooter({ text: `Trang ${page}/${totalPages} • Hiển thị ${pageItems.length}/${list.length} proxy` })
+    .setTimestamp();
+
+  const components = [];
+  if (totalPages > 1) {
+    components.push(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`p5s_status_page_${page - 1}`)
+          .setLabel('Trang trước')
+          .setEmoji('⬅️')
+          .setStyle(ButtonStyle.Secondary)
+          .setDisabled(page <= 1),
+        new ButtonBuilder()
+          .setCustomId(`p5s_status_page_${page}`)
+          .setLabel(`Trang ${page}/${totalPages}`)
+          .setEmoji('🔄')
+          .setStyle(ButtonStyle.Primary),
+        new ButtonBuilder()
+          .setCustomId(`p5s_status_page_${page + 1}`)
+          .setLabel('Trang sau')
+          .setEmoji('➡️')
+          .setStyle(ButtonStyle.Secondary)
+          .setDisabled(page >= totalPages)
+      )
+    );
+  }
+
+  return { embeds: [embed], components };
+}
+
 /**
  * @param {import('discord.js').Interaction} interaction
  * @param {import('../queue-dispatcher') | null} queueDispatcher
@@ -245,7 +300,8 @@ async function handleProxyButtons(interaction, queueDispatcher = null) {
   }
 
   const isConfirmAction = isBtn && customId.startsWith('p5s_confirm_');
-  if (isConfirmAction) {
+  const isStatusPageAction = isBtn && customId.startsWith('p5s_status_page_');
+  if (isConfirmAction || isStatusPageAction) {
     await interaction.deferUpdate();
   } else {
     await interaction.deferReply({ ephemeral: true });
@@ -359,33 +415,18 @@ async function handleProxyButtons(interaction, queueDispatcher = null) {
       return true;
     }
 
-    // 1. Kiểm tra số dư & danh sách đơn hàng Proxy5Stars
-    if (customId === 'p5s_status') {
+    // 1. Kiểm tra số dư & danh sách đơn hàng Proxy5Stars (có phân trang)
+    if (customId === 'p5s_status' || customId.startsWith('p5s_status_page_')) {
+      const requestedPage = customId.startsWith('p5s_status_page_')
+        ? parseInt(customId.replace('p5s_status_page_', ''), 10) || 1
+        : 1;
+
       const [balRes, list] = await Promise.all([
         proxy5stars.getBalance(),
         proxy5stars.listProxies()
       ]);
 
-      const lines = list.slice(0, 10).map((item, idx) => {
-        const { ipPort, tag } = getPoolStatusFor5StarsItem(item);
-        return `**#${idx + 1}** ${tag} | ID \`${item.idproxy}\` | Đơn \`${item.ma_don}\` | \`${ipPort || 'N/A'}\` (${item.giao_thuc || 'N/A'}) — \`${item.trang_thai}\` (còn \`${item.con_lai_ngay}d\`)`;
-      });
-
-      const embed = new EmbedBuilder()
-        .setTitle('📊 TÀI KHOẢN PROXY5STARS')
-        .setColor(0x3b82f6)
-        .addFields(
-          { name: '💰 Số dư hiện tại', value: `**${proxy5stars.formatVnd(balRes?.so_du)}**`, inline: true },
-          { name: '📦 Tổng số Proxy đang có', value: `\`${list.length}\` proxy`, inline: true },
-          {
-            name: '📋 Danh sách (tối đa 10 dòng đầu)',
-            value: lines.length > 0 ? lines.join('\n') : '*Không có proxy nào trong tài khoản.*',
-            inline: false
-          }
-        )
-        .setTimestamp();
-
-      await interaction.editReply({ embeds: [embed] });
+      await interaction.editReply(buildStatusPagePayload(balRes, list, requestedPage));
       return true;
     }
 
