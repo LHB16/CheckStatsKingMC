@@ -240,7 +240,59 @@ function parseLoreValue(loreArray) {
   return cleanMinecraftText(loreArray[0]);
 }
 
-// Hàm tải toàn bộ dữ liệu bảng xếp hạng đã cào từ file local
+// Hàm tải dữ liệu cache local live (leaderboard_cache.json)
+function loadLocalLiveCache() {
+  if (!fs.existsSync(CACHE_FILE)) return null;
+  try {
+    const raw = fs.readFileSync(CACHE_FILE, 'utf8');
+    return JSON.parse(raw);
+  } catch (err) {
+    console.error('[LeaderboardHelper] Lỗi đọc leaderboard_cache.json:', err.message);
+    return null;
+  }
+}
+
+// Lưu dữ liệu live vào file cache local (dự phòng khi MongoDB không sẵn sàng)
+function saveLeaderboardToLocalCache(categoryKey, title, players) {
+  try {
+    const config = resolveCategoryConfig(categoryKey);
+    const primaryKey = config ? config.key : categoryKey;
+    const dir = path.dirname(CACHE_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+
+    let existing = {};
+    if (fs.existsSync(CACHE_FILE)) {
+      try {
+        existing = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8')) || {};
+      } catch (_) {
+        existing = {};
+      }
+    }
+
+    if (!existing.byKey || typeof existing.byKey !== 'object') {
+      existing.byKey = {};
+    }
+
+    const nowIso = new Date().toISOString();
+    existing.updatedAt = nowIso;
+    existing.byKey[primaryKey] = {
+      categoryKey: primaryKey,
+      title: title || '',
+      players: Array.isArray(players) ? players : [],
+      scrapedAt: nowIso
+    };
+
+    fs.writeFileSync(CACHE_FILE, JSON.stringify(existing, null, 2), 'utf8');
+    return true;
+  } catch (err) {
+    console.warn('[LeaderboardHelper] Lỗi ghi leaderboard_cache.json:', err.message);
+    return false;
+  }
+}
+
+// Hàm tải toàn bộ dữ liệu bảng xếp hạng đã cào từ file local tĩnh
 function loadLeaderboardRawData() {
   const filePath = fs.existsSync(CACHE_FILE) ? CACHE_FILE : DATA_FILE;
   if (!fs.existsSync(filePath)) {
@@ -249,7 +301,14 @@ function loadLeaderboardRawData() {
 
   try {
     const raw = fs.readFileSync(filePath, 'utf8');
-    return JSON.parse(raw);
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.categories) {
+      return parsed;
+    }
+    if (filePath !== DATA_FILE && fs.existsSync(DATA_FILE)) {
+      return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    }
+    return parsed;
   } catch (err) {
     console.error('[LeaderboardHelper] Lỗi đọc dữ liệu cache:', err.message);
     return null;
@@ -274,9 +333,12 @@ async function getLeaderboardFromMongo(categoryKey) {
 }
 
 /**
- * Lưu dữ liệu bảng xếp hạng vào MongoDB
+ * Lưu dữ liệu bảng xếp hạng vào MongoDB và đồng bộ xuống cache local
  */
 async function saveLeaderboardToMongo(categoryKey, title, players) {
+  // Luôn cập nhật local cache song song làm lớp dự phòng
+  saveLeaderboardToLocalCache(categoryKey, title, players);
+
   if (!isMongoAvailable()) return false;
   try {
     const config = resolveCategoryConfig(categoryKey);
@@ -296,7 +358,7 @@ async function saveLeaderboardToMongo(categoryKey, title, players) {
 }
 
 /**
- * Lấy dữ liệu bảng xếp hạng (ưu tiên MongoDB, sau đó tới file local)
+ * Lấy dữ liệu bảng xếp hạng (ưu tiên MongoDB -> local live cache -> file dữ liệu tĩnh)
  * @param {string} typeKey - key của hạng mục (money, shards, kills, ...)
  * @returns {object|null}
  */
@@ -309,6 +371,7 @@ async function getLeaderboardCategory(typeKey) {
   if (mongoData && Array.isArray(mongoData.players) && mongoData.players.length > 0) {
     return {
       ...config,
+      source: 'mongo',
       scrapedAt: mongoData.scrapedAt,
       subGuiTitle: mongoData.title,
       totalPlayers: mongoData.players.length,
@@ -316,7 +379,21 @@ async function getLeaderboardCategory(typeKey) {
     };
   }
 
-  // 2. Thử lấy từ file local nếu có
+  // 2. Thử lấy từ local live cache (leaderboard_cache.json)
+  const localCache = loadLocalLiveCache();
+  const cachedEntry = localCache && localCache.byKey ? localCache.byKey[config.key] : null;
+  if (cachedEntry && Array.isArray(cachedEntry.players) && cachedEntry.players.length > 0) {
+    return {
+      ...config,
+      source: 'local_cache',
+      scrapedAt: cachedEntry.scrapedAt,
+      subGuiTitle: cachedEntry.title,
+      totalPlayers: cachedEntry.players.length,
+      players: cachedEntry.players
+    };
+  }
+
+  // 3. Thử lấy từ file tĩnh fallback nếu có
   const rawData = loadLeaderboardRawData();
   if (!rawData || !rawData.categories) return null;
 
@@ -347,6 +424,7 @@ async function getLeaderboardCategory(typeKey) {
 
   return {
     ...config,
+    source: 'static_fallback',
     scrapedAt: rawData.scrapedAt,
     subGuiTitle: rawCat.subGuiTitle,
     totalPlayers: formattedPlayers.length,
@@ -362,6 +440,7 @@ module.exports = {
   getLeaderboardCategory,
   getLeaderboardFromMongo,
   saveLeaderboardToMongo,
+  saveLeaderboardToLocalCache,
   loadLeaderboardRawData,
   parseLoreValue
 };

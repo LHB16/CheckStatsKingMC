@@ -75,7 +75,7 @@ function buildCategorySelectMenu(currentKey) {
 }
 
 // Helper tạo Embed Top 9
-function buildLeaderboardEmbed(categoryConfig, players) {
+function buildLeaderboardEmbed(categoryConfig, players, meta = {}) {
   const top9 = (players || []).slice(0, 9);
   const catEmoji = getCustomEmoji(categoryConfig.emojiKey) || '🏆';
 
@@ -86,13 +86,25 @@ function buildLeaderboardEmbed(categoryConfig, players) {
   });
 
   const titleText = `${catEmoji} Leaderboard: ${(categoryConfig.titleName || categoryConfig.name).toUpperCase()}`;
+  const isCached = Boolean(meta.isCached);
+  const footerText = isCached
+    ? 'CheckStatsKingMC • Dữ liệu Cache (Chưa quét Live) • Thiết kế bởi BinhLH'
+    : 'CheckStatsKingMC • Thiết kế bởi BinhLH';
 
-  return new EmbedBuilder()
+  const embed = new EmbedBuilder()
     .setTitle(titleText)
     .setColor(categoryConfig.color || '#2b2d31')
     .setDescription(lines.length > 0 ? lines.join('\n') : 'Chưa có dữ liệu người chơi.')
-    .setFooter({ text: 'CheckStatsKingMC • Thiết kế bởi BinhLH' })
-    .setTimestamp();
+    .setFooter({ text: footerText });
+
+  const parsedTs = meta.scrapedAt ? new Date(meta.scrapedAt) : null;
+  if (parsedTs && !isNaN(parsedTs.getTime())) {
+    embed.setTimestamp(parsedTs);
+  } else if (!isCached) {
+    embed.setTimestamp();
+  }
+
+  return embed;
 }
 
 module.exports = {
@@ -113,6 +125,8 @@ module.exports = {
     const categoryConfig = resolveCategoryConfig(currentType);
     currentType = categoryConfig.key;
     let players = null;
+    let isCached = false;
+    let scrapedAt = null;
 
     // 1. Thử cho bot in-game đi quét trực tiếp nếu có QueueDispatcher
     if (queueDispatcher) {
@@ -121,8 +135,12 @@ module.exports = {
         const liveResult = await queueDispatcher.enqueueTask('leaderboard', currentType, 25000);
         if (liveResult && Array.isArray(liveResult.players) && liveResult.players.length > 0) {
           players = liveResult.players;
-          // Lưu vào MongoDB để phục vụ các lần xem tiếp theo
+          scrapedAt = liveResult.scrapedAt || new Date().toISOString();
+          isCached = false;
+          // Lưu vào MongoDB & Cache local để phục vụ các lần xem tiếp theo
           await saveLeaderboardToMongo(currentType, liveResult.title, players);
+        } else {
+          console.warn(`[LB] ⚠️ Quét Live cho "${currentType}" trả về danh sách rỗng. Đang tìm kiếm trong Database/Cache...`);
         }
       } catch (err) {
         console.warn(`[LB] ⚠️ Quét trực tiếp in-game không thành công (${err.message}). Đang tìm kiếm trong Database...`);
@@ -134,6 +152,8 @@ module.exports = {
       const cached = await getLeaderboardCategory(currentType);
       if (cached && cached.players && cached.players.length > 0) {
         players = cached.players;
+        isCached = true;
+        scrapedAt = cached.scrapedAt || null;
       }
     }
 
@@ -145,7 +165,7 @@ module.exports = {
       });
     }
 
-    const embed = buildLeaderboardEmbed(categoryConfig, players);
+    const embed = buildLeaderboardEmbed(categoryConfig, players, { isCached, scrapedAt });
     const row = buildCategorySelectMenu(currentType);
 
     const replyMsg = await interaction.editReply({
@@ -175,27 +195,41 @@ module.exports = {
       await selectInteraction.deferUpdate();
 
       let newPlayers = null;
+      let newIsCached = false;
+      let newScrapedAt = null;
 
       // Quét live cho hạng mục mới được chọn
       if (queueDispatcher) {
         try {
+          console.log(`[LB] 🚀 Dropdown: Đang điều phối Minecraft Bot quét Live cho hạng mục: ${currentType}...`);
           const liveResult = await queueDispatcher.enqueueTask('leaderboard', currentType, 25000);
           if (liveResult && Array.isArray(liveResult.players) && liveResult.players.length > 0) {
             newPlayers = liveResult.players;
+            newScrapedAt = liveResult.scrapedAt || new Date().toISOString();
+            newIsCached = false;
             await saveLeaderboardToMongo(currentType, liveResult.title, newPlayers);
+          } else {
+            console.warn(`[LB] ⚠️ Dropdown quét Live "${currentType}" trả về rỗng. Đang đọc Cache...`);
           }
-        } catch (_) {}
+        } catch (err) {
+          console.warn(`[LB] ⚠️ Dropdown quét Live "${currentType}" thất bại (${err.message}). Đang đọc Cache...`);
+        }
       }
 
       if (!newPlayers || newPlayers.length === 0) {
         const cached = await getLeaderboardCategory(currentType);
-        if (cached && cached.players) {
+        if (cached && cached.players && cached.players.length > 0) {
           newPlayers = cached.players;
+          newIsCached = true;
+          newScrapedAt = cached.scrapedAt || null;
         }
       }
 
       if (newPlayers && newPlayers.length > 0) {
-        const newEmbed = buildLeaderboardEmbed(newConfig, newPlayers);
+        const newEmbed = buildLeaderboardEmbed(newConfig, newPlayers, {
+          isCached: newIsCached,
+          scrapedAt: newScrapedAt
+        });
         const newRow = buildCategorySelectMenu(currentType);
         await selectInteraction.editReply({
           embeds: [newEmbed],

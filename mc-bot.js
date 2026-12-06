@@ -339,14 +339,20 @@ function waitForGuiUpdate(bot, timeoutMs = 1500) {
     let isResolved = false;
     let debounceTimer = null;
     let timeoutTimer = null;
+    let trackedWindow = null;
+
+    const detachWindow = () => {
+      if (trackedWindow) {
+        trackedWindow.removeListener('updateSlot', onSlotUpdate);
+        trackedWindow = null;
+      }
+    };
 
     const cleanup = () => {
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (debounceTimer) clearTimeout(debounceTimer);
       bot.removeListener('windowOpen', onWindowOpen);
-      if (bot.currentWindow) {
-        bot.currentWindow.removeListener('updateSlot', onSlotUpdate);
-      }
+      detachWindow();
     };
 
     const done = () => {
@@ -360,23 +366,136 @@ function waitForGuiUpdate(bot, timeoutMs = 1500) {
       done();
     }, timeoutMs);
 
-    const onWindowOpen = () => {
-      if (debounceTimer) clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(done, 150);
-    };
-
     const onSlotUpdate = (slot) => {
       if (slot >= 0 && slot < 45) {
         if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(done, 150);
+        debounceTimer = setTimeout(done, 180);
       }
+    };
+
+    const attachWindow = (win) => {
+      if (!win || win === trackedWindow) return;
+      detachWindow();
+      trackedWindow = win;
+      trackedWindow.on('updateSlot', onSlotUpdate);
+    };
+
+    const onWindowOpen = (win) => {
+      attachWindow(win || bot.currentWindow);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(done, 250);
     };
 
     bot.once('windowOpen', onWindowOpen);
     if (bot.currentWindow) {
-      bot.currentWindow.on('updateSlot', onSlotUpdate);
+      attachWindow(bot.currentWindow);
     }
   });
+}
+
+// Kiểm tra xem cửa sổ hiện tại có phải Menu tổng /leaderboard hay không
+function isMainLeaderboardMenuWindow(win) {
+  if (!win) return false;
+  const rawTitle = parseMinecraftJSON(win.title || '');
+  const normTitle = normalizeSmallCaps(cleanMinecraftText(rawTitle));
+  const slots = Array.isArray(win.slots) ? win.slots : [];
+  const maxCheck = Math.min(27, win.inventoryStart || 27, slots.length);
+  const hasPlayerHead = slots.slice(0, maxCheck).some(item => item && item.name === 'player_head');
+
+  if (normTitle.includes('leaderboard') && !normTitle.includes('top')) {
+    return true;
+  }
+
+  // Menu tổng /leaderboard có emerald (slot 0), amethyst_shard (slot 1) và không có player_head
+  const hasCategoryIcons = Boolean(
+    slots[0] && slots[0].name === 'emerald' &&
+    slots[1] && slots[1].name === 'amethyst_shard'
+  );
+  return hasCategoryIcons && !hasPlayerHead;
+}
+
+// Kiểm tra xem cửa sổ hiện tại có phải Sub-GUI Top Players (ᴛᴏᴘ ...) hay không
+function isTopPlayersLeaderboardWindow(win) {
+  if (!win || isMainLeaderboardMenuWindow(win)) return false;
+  const rawTitle = parseMinecraftJSON(win.title || '');
+  const normTitle = normalizeSmallCaps(cleanMinecraftText(rawTitle));
+  const slots = Array.isArray(win.slots) ? win.slots : [];
+  const maxCheck = Math.min(45, win.inventoryStart || 45, slots.length);
+  const hasPlayerHead = slots.slice(0, maxCheck).some(item => item && item.name === 'player_head');
+  return normTitle.includes('top') || hasPlayerHead;
+}
+
+// Trích xuất danh sách người chơi từ Sub-GUI Top Players
+function parseLeaderboardWindowPlayers(win) {
+  if (!win || !Array.isArray(win.slots)) return [];
+  const maxSlots = Math.min(45, win.inventoryStart || 45, win.slots.length);
+  const players = [];
+
+  for (let s = 0; s < maxSlots; s++) {
+    const item = win.slots[s];
+    if (!item || isEmptyOrDecorSlot(item)) continue;
+
+    const itemNameLower = (item.name || '').toLowerCase();
+    if (itemNameLower === 'arrow' || itemNameLower === 'paper') continue;
+
+    const customName = item.customName ? cleanMinecraftText(parseMinecraftJSON(item.customName)) : null;
+    const displayName = item.displayName ? cleanMinecraftText(parseMinecraftJSON(item.displayName)) : null;
+    const fullName = customName || displayName || item.name;
+
+    let lore = [];
+    if (Array.isArray(item.customLore) && item.customLore.length > 0) {
+      lore = item.customLore
+        .map(line => cleanMinecraftText(parseMinecraftJSON(line)))
+        .filter(Boolean);
+    } else {
+      lore = extractLoreFromNbt(item.nbt)
+        .map(line => cleanMinecraftText(parseMinecraftJSON(line)))
+        .filter(Boolean);
+    }
+
+    const isPlayerHead = itemNameLower === 'player_head';
+    const hasRankPrefix = /^#\d+\s+\S/.test(fullName);
+
+    if (isPlayerHead || hasRankPrefix) {
+      let rank = players.length + 1;
+      let username = fullName;
+      const rankMatch = username.match(/^#(\d+)\s*(.*)$/);
+      if (rankMatch) {
+        rank = parseInt(rankMatch[1], 10);
+        username = rankMatch[2].trim();
+      }
+
+      // Trích xuất skin từ NBT của player_head nếu có
+      if (item.nbt && username) {
+        try {
+          const skinData = skinHelper.extractSkinDataFromNbt(item.nbt);
+          if (skinData && skinData.url) {
+            skinHelper.saveSkin(username, skinData.url, skinData.model);
+          }
+        } catch (_) {}
+      }
+
+      let value = '0';
+      for (const line of lore) {
+        const cl = cleanMinecraftText(parseMinecraftJSON(line));
+        const normCl = normalizeSmallCaps(cl);
+        if (cl && !normCl.includes('click') && !normCl.includes('bam vao') && !normCl.includes('trang')) {
+          value = cl;
+          break;
+        }
+      }
+
+      players.push({
+        rank,
+        username: username || `Người chơi #${rank}`,
+        value,
+        skinUrl: skinHelper.getAvatarUrl(username, 64, true)
+      });
+    }
+  }
+
+  players.sort((a, b) => a.rank - b.rank);
+  return players;
 }
 
 function checkIpLimit(text) {
@@ -2657,28 +2776,29 @@ class PersistentBot extends EventEmitter {
       }
 
       const categoryCmdMap = {
-        'money': { cmdArg: 'money', slot: 0 },
-        'shard': { cmdArg: 'shards', slot: 1 },
-        'shards': { cmdArg: 'shards', slot: 1 },
-        'kills': { cmdArg: 'kills', slot: 2 },
-        'deaths': { cmdArg: 'deaths', slot: 3 },
-        'played': { cmdArg: 'played', slot: 4 },
-        'blocks_placed': { cmdArg: 'blocks_placed', slot: 5 },
-        'blocks_mined': { cmdArg: 'blocks_mined', slot: 6 },
-        'mob_kills': { cmdArg: 'mob_kills', slot: 7 },
-        'shop_buy': { cmdArg: 'buy_total', slot: 8 },
-        'shop_buy_total': { cmdArg: 'buy_total', slot: 8 },
-        'buy_total': { cmdArg: 'buy_total', slot: 8 },
-        'shop_sell': { cmdArg: 'sell_total', slot: 9 },
-        'shop_sell_total': { cmdArg: 'sell_total', slot: 9 },
-        'sell_total': { cmdArg: 'sell_total', slot: 9 },
-        'breed': { cmdArg: 'breed', slot: 10 },
-        'animals_breed': { cmdArg: 'breed', slot: 10 }
+        'money': { cmdArg: 'money', directCmd: '/baltop', slot: 0, itemType: 'emerald' },
+        'shard': { cmdArg: 'shards', slot: 1, itemType: 'amethyst_shard' },
+        'shards': { cmdArg: 'shards', slot: 1, itemType: 'amethyst_shard' },
+        'kills': { cmdArg: 'kills', slot: 2, itemType: 'netherite_sword' },
+        'deaths': { cmdArg: 'deaths', slot: 3, itemType: 'skeleton_skull' },
+        'played': { cmdArg: 'played', slot: 4, itemType: 'clock' },
+        'blocks_placed': { cmdArg: 'blocks_placed', slot: 5, itemType: 'bricks' },
+        'blocks_mined': { cmdArg: 'blocks_mined', slot: 6, itemType: 'diamond_pickaxe' },
+        'mob_kills': { cmdArg: 'mob_kills', slot: 7, itemType: 'zombie_head' },
+        'shop_buy': { cmdArg: 'buy_total', slot: 8, itemType: 'chest' },
+        'shop_buy_total': { cmdArg: 'buy_total', slot: 8, itemType: 'chest' },
+        'buy_total': { cmdArg: 'buy_total', slot: 8, itemType: 'chest' },
+        'shop_sell': { cmdArg: 'sell_total', slot: 9, itemType: 'gold_ingot' },
+        'shop_sell_total': { cmdArg: 'sell_total', slot: 9, itemType: 'gold_ingot' },
+        'sell_total': { cmdArg: 'sell_total', slot: 9, itemType: 'gold_ingot' },
+        'breed': { cmdArg: 'breed', slot: 10, itemType: 'wheat' },
+        'animals_breed': { cmdArg: 'breed', slot: 10, itemType: 'wheat' }
       };
 
-      const info = categoryCmdMap[categoryKey] || { cmdArg: categoryKey, slot: 0 };
+      const normalizedKey = String(categoryKey || 'money').toLowerCase().trim();
+      const info = categoryCmdMap[normalizedKey] || { cmdArg: normalizedKey, slot: 0, itemType: null };
 
-      this.targetPlayer = categoryKey || 'money';
+      this.targetPlayer = normalizedKey || 'money';
       this.currentAction = 'leaderboard';
       this.statsPromiseResolve = resolve;
       this.statsPromiseReject = reject;
@@ -2700,122 +2820,132 @@ class PersistentBot extends EventEmitter {
       try {
         if (this.bot.currentWindow) {
           try { this.bot.closeWindow(this.bot.currentWindow); } catch (_) {}
-          await new Promise(r => setTimeout(r, 300));
+          await new Promise(r => setTimeout(r, 250));
         }
+
+        if (isCleanedUp || !this.bot || !this.isBotOnline) return;
 
         let activeWin = null;
-        if (info.cmdArg) {
-          console.log(`[MC-Bot] ⚡ Mở trực tiếp GUI Leaderboard: /leaderboard ${info.cmdArg}...`);
-          this.bot.chat(`/leaderboard ${info.cmdArg}`);
-          activeWin = await waitForGuiUpdate(this.bot, 2500);
+        const firstCmd = info.directCmd || (info.cmdArg ? `/leaderboard ${info.cmdArg}` : '/leaderboard');
+
+        console.log(`[MC-Bot] ⚡ Mở trực tiếp GUI Leaderboard: ${firstCmd}...`);
+        const directWait = waitForGuiUpdate(this.bot, 2800);
+        this.bot.chat(firstCmd);
+        activeWin = (await directWait) || this.bot.currentWindow;
+
+        if (isCleanedUp || !this.bot || !this.isBotOnline) return;
+
+        let isDirectSubGui = isTopPlayersLeaderboardWindow(activeWin);
+        if (isDirectSubGui) {
+          const cleanDirectTitle = cleanMinecraftText(parseMinecraftJSON(activeWin.title || ''));
+          console.log(`[MC-Bot] 🎯 Đã mở thẳng GUI Top Players: "${cleanDirectTitle}" trong 1 bước!`);
         }
 
-        // Kiểm tra xem GUI mở ra có phải là GUI Top Players trực tiếp không
-        let isDirectSubGui = false;
-        if (activeWin) {
-          const rawTitle = parseMinecraftJSON(activeWin.title || '');
-          const cleanTitle = cleanMinecraftText(rawTitle).toLowerCase();
-          // Nếu tiêu đề chứa "top" hoặc slot có chứa player_head
-          const hasHeads = activeWin.slots.slice(0, 15).some(item => item && (item.name.includes('head') || item.name.includes('skull')));
-          if (cleanTitle.includes('top') || hasHeads) {
-            isDirectSubGui = true;
-            console.log(`[MC-Bot] 🎯 Đã mở thẳng GUI Top Players: "${cleanTitle}" trong 1 bước!`);
-          }
-        }
-
-        // Nếu không mở thẳng được GUI Top, fallback về quy trình click slot trong Menu tổng
+        // Nếu chưa ở GUI Top Players (không phản hồi hoặc server mở Menu tổng /leaderboard), đi qua Menu tổng
         if (!isDirectSubGui) {
-          if (!activeWin) {
-            console.log(`[MC-Bot] ⚠️ Lệnh trực tiếp không phản hồi. Gõ /leaderboard để mở menu tổng...`);
+          if (!isMainLeaderboardMenuWindow(activeWin)) {
+            if (this.bot.currentWindow) {
+              try { this.bot.closeWindow(this.bot.currentWindow); } catch (_) {}
+              await new Promise(r => setTimeout(r, 200));
+            }
+            if (isCleanedUp || !this.bot || !this.isBotOnline) return;
+
+            console.log(`[MC-Bot] ⚠️ Lệnh trực tiếp không mở thẳng Sub-GUI. Gõ /leaderboard để mở menu tổng...`);
+            const menuWait = waitForGuiUpdate(this.bot, 3500);
             this.bot.chat('/leaderboard');
-            activeWin = await waitForGuiUpdate(this.bot, 3500);
+            activeWin = (await menuWait) || this.bot.currentWindow;
           }
+
+          if (isCleanedUp || !this.bot || !this.isBotOnline) return;
+
           if (!activeWin) {
             cleanup();
             return reject(new Error('Không mở được GUI /leaderboard từ server.'));
           }
 
-          console.log(`[MC-Bot] Đã ở Menu tổng. Nhấp Slot #${info.slot} (${categoryKey})...`);
-          this.bot.clickWindow(info.slot, 0, 0);
-
-          activeWin = await waitForGuiUpdate(this.bot, 3500);
-          if (!activeWin) {
-            cleanup();
-            return reject(new Error(`Không nhận được sub-GUI sau khi click slot #${info.slot}`));
+          // Nếu Menu tổng vừa mở nhưng item chưa kịp nạp, chờ ngắn để slot xuất hiện
+          if (!activeWin.slots || !activeWin.slots[info.slot]) {
+            await waitForGuiUpdate(this.bot, 1000);
+            activeWin = this.bot.currentWindow || activeWin;
           }
-        }
 
-        const rawTitle = parseMinecraftJSON(activeWin.title || '');
-        const cleanTitle = cleanMinecraftText(rawTitle);
-        const maxSlots = activeWin.inventoryStart || 54;
+          if (isCleanedUp || !this.bot || !this.isBotOnline) return;
 
-        const players = [];
-
-        for (let s = 0; s < maxSlots; s++) {
-          const item = activeWin.slots[s];
-          if (!item) continue;
-
-          let customName = item.customName ? cleanMinecraftText(parseMinecraftJSON(item.customName)) : null;
-          let displayName = item.displayName ? cleanMinecraftText(item.displayName) : null;
-          let lore = extractLoreFromNBT(item.nbt);
-
-          let fullName = customName || displayName || item.name;
-
-          const hasRankLore = lore.some(line => {
-            const l = line.toLowerCase();
-            return l.includes('top') || l.includes('#') || l.includes('hạng') || l.includes('điểm') || l.includes('$');
-          });
-
-          if (item.name.includes('head') || item.name.includes('skull') || hasRankLore) {
-            let rank = players.length + 1;
-            let username = fullName;
-            const rankMatch = username.match(/^#(\d+)\s*(.*)$/);
-            if (rankMatch) {
-              rank = parseInt(rankMatch[1], 10);
-              username = rankMatch[2].trim();
-            }
-
-            let value = '0';
-            for (const line of lore) {
-              if (typeof line === 'string' && line.trim().startsWith('{')) {
-                try {
-                  const obj = JSON.parse(line);
-                  if (obj.text) { value = cleanMinecraftText(obj.text); break; }
-                } catch (_) {}
-              }
-              const cl = cleanMinecraftText(line);
-              if (cl && !cl.toLowerCase().includes('click') && !cl.toLowerCase().includes('trang')) {
-                value = cl;
+          // Tìm đúng slot hạng mục theo itemType (fallback về info.slot cố định)
+          let targetSlot = info.slot;
+          const menuSlotLimit = Math.min(activeWin.inventoryStart || 27, (activeWin.slots || []).length);
+          if (info.itemType && Array.isArray(activeWin.slots)) {
+            for (let s = 0; s < menuSlotLimit; s++) {
+              if (activeWin.slots[s] && activeWin.slots[s].name === info.itemType) {
+                targetSlot = s;
                 break;
               }
             }
+          }
 
-            players.push({
-              rank,
-              username: username || `Người chơi #${rank}`,
-              value: value,
-              skinUrl: skinHelper.getAvatarUrl(username, 64, true)
-            });
+          console.log(`[MC-Bot] Đã ở Menu tổng. Nhấp Slot #${targetSlot} (${normalizedKey})...`);
+          const subGuiWait = waitForGuiUpdate(this.bot, 3500);
+          try {
+            const clickRes = this.bot.clickWindow(targetSlot, 0, 0);
+            if (clickRes && typeof clickRes.catch === 'function') {
+              clickRes.catch(() => {});
+            }
+          } catch (clickErr) {
+            console.warn(`[MC-Bot] ⚠️ Lỗi khi click slot #${targetSlot}:`, clickErr.message);
+          }
+
+          activeWin = (await subGuiWait) || this.bot.currentWindow;
+
+          // Nếu sự kiện updateSlot của menu tổng fire sớm trước khi sub-GUI mở ra, chờ thêm 1 nhịp
+          if (!isCleanedUp && activeWin && isMainLeaderboardMenuWindow(activeWin)) {
+            activeWin = (await waitForGuiUpdate(this.bot, 2500)) || this.bot.currentWindow;
+          }
+
+          if (isCleanedUp || !this.bot || !this.isBotOnline) return;
+
+          if (!activeWin || isMainLeaderboardMenuWindow(activeWin)) {
+            cleanup();
+            return reject(new Error(`Không nhận được sub-GUI sau khi click slot #${targetSlot}`));
           }
         }
 
-        console.log(`[MC-Bot] ✅ Đã cào được ${players.length} người chơi trong ${cleanTitle}. Đóng GUI...`);
+        // Chờ ngắn nếu Sub-GUI vừa mở nhưng packet window_items (player_head) tới trễ qua Proxy
+        let players = parseLeaderboardWindowPlayers(activeWin);
+        if (players.length === 0 && !isCleanedUp) {
+          await waitForGuiUpdate(this.bot, 1500);
+          activeWin = this.bot.currentWindow || activeWin;
+          players = parseLeaderboardWindowPlayers(activeWin);
+        }
+
+        if (isCleanedUp) return;
+
+        const rawTitle = parseMinecraftJSON(activeWin.title || '');
+        const cleanTitle = cleanMinecraftText(rawTitle);
 
         try {
           this.bot.closeWindow(activeWin);
         } catch (_) {}
 
+        if (players.length === 0) {
+          cleanup();
+          return reject(new Error(`GUI "${cleanTitle || 'Leaderboard'}" không có dữ liệu người chơi hợp lệ.`));
+        }
+
+        console.log(`[MC-Bot] ✅ Đã cào được ${players.length} người chơi trong "${cleanTitle}" (Top 1: ${players[0].username} - ${players[0].value}). Đóng GUI...`);
+
         cleanup();
 
         resolve({
-          categoryKey,
+          categoryKey: normalizedKey,
           title: cleanTitle,
           players: players.slice(0, 9),
           scrapedAt: new Date().toISOString()
         });
       } catch (err) {
-        cleanup();
-        reject(err);
+        if (!isCleanedUp) {
+          cleanup();
+          reject(err);
+        }
       }
     });
   }
@@ -3074,7 +3204,11 @@ PersistentBot._helpers = {
   isEmptyOrDecorSlot,
   parseGuiPageInfo,
   buildGuiPageSignature,
-  extractAmethystToolInfo
+  extractAmethystToolInfo,
+  extractLoreFromNbt,
+  isMainLeaderboardMenuWindow,
+  isTopPlayersLeaderboardWindow,
+  parseLeaderboardWindowPlayers
 };
 
 module.exports = PersistentBot;
