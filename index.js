@@ -193,10 +193,22 @@ function generateRandomUsername(length = 10) {
 /**
  * Gửi tin nhắn an toàn (tự động chia nhỏ văn bản nếu vượt quá 1900 ký tự)
  */
-async function safeSend(channel, payload) {
+function withTimeout(promise, ms, label = 'Thao tác') {
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} quá thời gian chờ (${ms}ms)`));
+    }, ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+async function safeSend(channel, payload, timeoutMs = 20000) {
   if (typeof payload === 'string') {
     if (payload.length <= 1900) {
-      return await channel.send(payload);
+      return await withTimeout(channel.send(payload), timeoutMs, 'Gửi tin nhắn Discord');
     }
     const chunks = [];
     let remaining = payload;
@@ -211,11 +223,11 @@ async function safeSend(channel, payload) {
       remaining = remaining.substring(splitIdx).trimStart();
     }
     for (const chunk of chunks) {
-      await channel.send(chunk);
+      await withTimeout(channel.send(chunk), timeoutMs, 'Gửi tin nhắn Discord');
     }
     return;
   }
-  return await channel.send(payload);
+  return await withTimeout(channel.send(payload), timeoutMs, 'Gửi tin nhắn Discord');
 }
 
 const RESTART_KEEP_MODES = new Set(['keep', 'giu', 'giuten', 'same', 'old']);
@@ -1803,7 +1815,32 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       GatewayIntentBits.DirectMessages,
       GatewayIntentBits.MessageContent
     ],
-    partials: [Partials.Channel, Partials.Message, Partials.User]
+    partials: [Partials.Channel, Partials.Message, Partials.User],
+    rest: {
+      timeout: 15000,
+      retries: 2,
+      // Từ chối ngay nếu Discord yêu cầu chờ rate-limit quá 10 giây để tránh treo hàng đợi
+      rejectOnRateLimit: (rateLimitData) => {
+        const waitMs = Number(rateLimitData?.retryAfter || rateLimitData?.timeToReset || 0);
+        return waitMs > 10000;
+      }
+    }
+  });
+
+  client.on('error', (err) => {
+    console.error('[Discord-Client] Lỗi kết nối/Gateway:', err?.message || err);
+  });
+
+  client.on('warn', (info) => {
+    console.warn('[Discord-Client] Cảnh báo:', info);
+  });
+
+  client.rest.on('rateLimited', (info) => {
+    const waitMs = Number(info?.retryAfter || info?.timeToReset || 0);
+    console.warn(
+      `[Discord-REST] ⚠️ Bị giới hạn tốc độ (Rate Limit): ${info?.method || 'REQ'} ${info?.route || ''} ` +
+      `| Chờ: ${waitMs}ms | Global: ${Boolean(info?.global)} | Scope: ${info?.scope || 'unknown'}`
+    );
   });
   
   global.globalDiscordClient = client;
@@ -2949,10 +2986,16 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
            }
          }
 
-         const workers = await queueDispatcher.getAllWorkersStatus();
+         const tStatusStart = Date.now();
+         const workers = await withTimeout(
+           queueDispatcher.getAllWorkersStatus(),
+           15000,
+           'Lấy trạng thái Workers'
+         );
+         console.log(`[Admin-Debug] Đã lấy ${workers.length} Workers trong ${Date.now() - tStatusStart}ms, đang gửi phản hồi...`);
          if (workers.length === 0) {
            const barrierEmoji = getCustomEmoji('barrier');
-           await message.channel.send(`${barrierEmoji} Hiện chưa có Worker nào được cấu hình.`);
+           await safeSend(message.channel, `${barrierEmoji} Hiện chưa có Worker nào được cấu hình.`);
            return;
          }
 
@@ -2985,7 +3028,9 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
          });
          text += `💡 *Mẹo: Dùng \`!worker off <stt|all>\` để tắt Bot khỏi server (Worker vẫn chạy), hoặc \`!worker on <stt|all>\` để bật lại.*`;
 
+         const tSendStart = Date.now();
          await safeSend(message.channel, text);
+         console.log(`[Admin-Debug] Đã gửi xong phản hồi lệnh "${command}" (${Date.now() - tSendStart}ms).`);
       } else if (command === 'restart') {
          const { showHelp, changeName, target } = parseRestartCommandArgs(args);
 
