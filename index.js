@@ -1808,13 +1808,18 @@ function startTrackerScheduler(queueDispatcher) {
 
 // 3. Khởi tạo Discord Client (Nếu ở chế độ 'master' hoặc 'standalone')
 if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
+  const ENABLE_MESSAGE_CONTENT_INTENT = process.env.ENABLE_MESSAGE_CONTENT_INTENT !== 'false';
+  const clientIntents = [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.DirectMessages
+  ];
+  if (ENABLE_MESSAGE_CONTENT_INTENT) {
+    clientIntents.push(GatewayIntentBits.MessageContent);
+  }
+
   const client = new Client({
-    intents: [
-      GatewayIntentBits.Guilds,
-      GatewayIntentBits.GuildMessages,
-      GatewayIntentBits.DirectMessages,
-      GatewayIntentBits.MessageContent
-    ],
+    intents: clientIntents,
     partials: [Partials.Channel, Partials.Message, Partials.User],
     rest: {
       timeout: 15000,
@@ -1824,6 +1829,55 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
         const waitMs = Number(rateLimitData?.retryAfter || rateLimitData?.timeToReset || 0);
         return waitMs > 10000;
       }
+    }
+  });
+
+  // Cơ chế tự động fallback nếu Discord thu hồi MessageContent Intent (lỗi Gateway 4014)
+  const rawLogin = client.login.bind(client);
+  let lastLoginToken = DISCORD_TOKEN;
+  let isRecoveringDisallowedIntent = false;
+
+  const isDisallowedIntentError = (err) => {
+    if (!err) return false;
+    if (err.code === 4014) return true;
+    const msg = String(err.message || err);
+    return /disallowed intent|4014/i.test(msg);
+  };
+
+  const fallbackWithoutMessageContent = async (tokenToUse, source) => {
+    if (isRecoveringDisallowedIntent) return null;
+    if (!client.options.intents?.has(GatewayIntentBits.MessageContent)) return null;
+    isRecoveringDisallowedIntent = true;
+    try {
+      console.warn(
+        `[Discord-Client] ⚠️ Phát hiện lỗi 4014 / Disallowed Intents (${source}). ` +
+        'Tự động gỡ MessageContent Intent và đăng nhập lại (Slash Commands + DM vẫn hoạt động)...'
+      );
+      client.options.intents = client.options.intents.remove(GatewayIntentBits.MessageContent);
+      await client.destroy().catch(() => {});
+      return await rawLogin(tokenToUse || lastLoginToken || DISCORD_TOKEN);
+    } finally {
+      isRecoveringDisallowedIntent = false;
+    }
+  };
+
+  client.login = async (token = DISCORD_TOKEN) => {
+    if (token) lastLoginToken = token;
+    try {
+      return await rawLogin(token);
+    } catch (err) {
+      if (isDisallowedIntentError(err) && client.options.intents?.has(GatewayIntentBits.MessageContent)) {
+        return await fallbackWithoutMessageContent(token, 'login');
+      }
+      throw err;
+    }
+  };
+
+  client.on('shardDisconnect', (event, shardId) => {
+    if (event?.code === 4014 && client.options.intents?.has(GatewayIntentBits.MessageContent)) {
+      fallbackWithoutMessageContent(lastLoginToken, `shardDisconnect #${shardId}`).catch((err) => {
+        console.error('[Discord-Client] ❌ Lỗi khi tự động đăng nhập lại sau 4014:', err?.message || err);
+      });
     }
   });
 
