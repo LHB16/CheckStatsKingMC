@@ -44,6 +44,22 @@ module.exports = {
       }
 
       const balanceText = (typeof result === 'object' && result.balance) ? result.balance : String(result || '');
+      const isNotFound = Boolean(result && typeof result === 'object' && result.notFound) ||
+        balanceText.toLowerCase().includes('không tìm thấy');
+
+      if (isNotFound) {
+        const notFoundEmbed = new EmbedBuilder()
+          .setTitle(`${netherStarEmoji} Balance: **${targetPlayer}** ${netherStarEmoji}`)
+          .setColor('#ef4444')
+          .setThumbnail(skinHelper.getAvatarUrl(targetPlayer, 64, true))
+          .setDescription(`${barrierEmoji} **Lưu ý:** ${balanceText || `Không tìm thấy người chơi **${targetPlayer}** hoặc người chơi chưa từng đăng nhập.`}`)
+          .setFooter({ text: 'CheckStatsKingMC • Thiết kế bởi BinhLH' })
+          .setTimestamp();
+
+        await interaction.editReply({ embeds: [notFoundEmbed], components: [] });
+        return;
+      }
+
       let cleanVal = balanceText;
       if (cleanVal.includes('$')) {
         const dollarIndex = cleanVal.indexOf('$');

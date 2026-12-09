@@ -588,6 +588,7 @@ class PersistentBot extends EventEmitter {
     this.statsPromiseResolve = null;
     this.statsPromiseReject = null;
     this.statsTimeout = null;
+    this.onStatsMessageListener = null;
     this.targetPlayer = null;
     this.currentAction = null; // 'stats' | 'bal' | 'order' | 'ah'
     this.isProcessingOrder = false;
@@ -2123,24 +2124,34 @@ class PersistentBot extends EventEmitter {
       }, timeoutMs);
 
       const onMessage = (message, messagePosition, jsonMsg) => {
-        if (message.includes(player) && (message.includes(' có $') || message.includes(' balance ') || message.includes('$'))) {
-          if (message.includes('<') && message.includes('>')) return;
-          if (message.includes(': ')) return;
+        const cleanMsg = cleanMinecraftText(message).trim();
+        const lowerMsg = cleanMsg.toLowerCase();
 
+        if (cleanMsg.includes('<') && cleanMsg.includes('>')) return;
+        if (cleanMsg.includes(': ')) return;
+
+        if (lowerMsg.includes(player.toLowerCase()) && (lowerMsg.includes(' có $') || lowerMsg.includes(' balance ') || cleanMsg.includes('$'))) {
           clearTimeout(timeoutId);
           this.bot.removeListener('messagestr', onMessage);
           this.cleanupStatsState();
           const skin = skinHelper.getSkin(player);
           resolve({
-            balance: message.trim(),
+            balance: cleanMsg,
             skin: skin || null
           });
-        } else if ((message.includes('không tìm thấy') || message.includes('not found')) && message.includes(player)) {
+        } else if (
+          lowerMsg.includes('không tìm thấy người chơi') ||
+          lowerMsg.includes('không tìm thấy') ||
+          lowerMsg.includes('not found') ||
+          lowerMsg.includes('chưa vào server')
+        ) {
+          console.log(`[MC-Bot] ℹ️ Server thông báo không tìm thấy balance cho "${player}": ${cleanMsg}`);
           clearTimeout(timeoutId);
           this.bot.removeListener('messagestr', onMessage);
           this.cleanupStatsState();
           const skin = skinHelper.getSkin(player);
           resolve({
+            notFound: true,
             balance: `Không tìm thấy người chơi **${player}** hoặc người chơi chưa từng đăng nhập.`,
             skin: skin || null
           });
@@ -2168,6 +2179,34 @@ class PersistentBot extends EventEmitter {
       this.currentAction = 'stats';
       this.statsPromiseResolve = resolve;
       this.statsPromiseReject = reject;
+
+      this.onStatsMessageListener = (message) => {
+        if (!this.statsPromiseResolve) return;
+        const cleanMsg = cleanMinecraftText(message).trim();
+        const lowerMsg = cleanMsg.toLowerCase();
+
+        if (cleanMsg.includes('<') && cleanMsg.includes('>')) return;
+        if (cleanMsg.includes(': ')) return;
+
+        if (
+          lowerMsg.includes('không tìm thấy dữ liệu') ||
+          lowerMsg.includes('chưa vào server') ||
+          lowerMsg.includes('không tìm thấy người chơi') ||
+          lowerMsg.includes('player not found')
+        ) {
+          console.log(`[MC-Bot] ℹ️ Server thông báo không tìm thấy stats cho "${player}": ${cleanMsg}`);
+          const resolveFn = this.statsPromiseResolve;
+          const skin = skinHelper.getSkin(player);
+          this.cleanupStatsState();
+          resolveFn({
+            success: true,
+            serverUsed: `${this.hosts[this.currentHostIndex]}:${this.port}`,
+            items: [],
+            skin: skin || null
+          });
+        }
+      };
+      this.bot.on('messagestr', this.onStatsMessageListener);
 
       console.log(`[MC-Bot] Yêu cầu lấy stats: ${player}`);
       this.bot.chat(`/stats ${player}`);
@@ -3189,6 +3228,10 @@ class PersistentBot extends EventEmitter {
     if (this.onBountyMessageListener && this.bot) {
       this.bot.removeListener('messagestr', this.onBountyMessageListener);
       this.onBountyMessageListener = null;
+    }
+    if (this.onStatsMessageListener && this.bot) {
+      this.bot.removeListener('messagestr', this.onStatsMessageListener);
+      this.onStatsMessageListener = null;
     }
     if (this.statsTimeout) {
       clearTimeout(this.statsTimeout);
