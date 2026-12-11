@@ -121,7 +121,7 @@ async function getEffectiveMasterUrl() {
 // Chỉ nạp các module nặng của Master / Discord khi không phải là Worker thuần túy
 let Client, GatewayIntentBits, Partials, ActivityType;
 let QueueDispatcher, CommandHandler, handleReportButtons, sendBanAlert, configHelper;
-let handleAiChatMessage, handleMathMessage, isMathExpression, trackerHelper;
+let handleAiChatMessage, handleMathMessage, isMathExpression, detectMessageIntent, trackerHelper;
 let handleTrackerButtons, buildTrackerOverviewMessage, handlePaginationButtons, handleProxyButtons;
 let getCustomEmoji, handleDashboardRequest, syncDiscordGuilds, renderManager, wispbyteManager, botHostingManager, masterElection, itemHelper, proxyManager, proxy5stars, analyticsHelper;
 
@@ -133,6 +133,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
   configHelper = require('./helpers/configHelper');
   ({ handleAiChatMessage } = require('./handlers/aiChatHandler'));
   ({ handleMathMessage, isMathExpression } = require('./handlers/mathHandler'));
+  ({ detectMessageIntent } = require('./helpers/messageIntentHelper'));
   trackerHelper = require('./helpers/trackerHelper');
   ({ handleTrackerButtons, buildTrackerOverviewMessage } = require('./handlers/trackerButtonHandler'));
   ({ handlePaginationButtons } = require('./helpers/paginationHelper'));
@@ -2082,78 +2083,60 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       return;
     }
 
-    // 1. Nhận diện ngữ cảnh: Tin nhắn riêng (DM)
+    // 1. Nhận diện ngữ cảnh & phân tích xem tin nhắn có thực sự gọi lệnh hợp lệ của Bot hay không
     const isDirectMessage = !message.guild;
     const cleanText = (message.content || '').trim();
-
-    // KIỂM TRA GIỚI HẠN MÁY CHỦ CHO PHÉP (Hỗ trợ Whitelist, Blacklist & Membership, Master vẫn DM bình thường)
     const isAdmin = ADMIN_ID && message.author.id === ADMIN_ID;
 
+    const intent = detectMessageIntent(cleanText, {
+      isDirectMessage,
+      isAiChatEnabled: global.isAiChatEnabled === true,
+      isMathExpression
+    });
+
+    // Bỏ qua hoàn toàn nếu tin nhắn không gọi lệnh hợp lệ của Bot (VD: '?', '???', '? gì vậy', tag @Bot, hoặc ?ai/?chat khi AI đang tắt trong server)
+    if (intent.kind === 'none' || intent.kind === 'ai_disabled_ignored') {
+      return;
+    }
+
+    // KIỂM TRA GIỚI HẠN MÁY CHỦ CHO PHÉP (Chỉ chạy khi tin nhắn thực sự gọi lệnh hợp lệ, ngoại trừ Admin)
     if (!isAdmin) {
       const mode = configHelper.getRestrictionMode();
 
-      // Kiểm tra xem tin nhắn có thực sự tương tác/gọi đích danh Bot hay không
-      // Bỏ qua hoàn toàn nếu tin nhắn chỉ tag @everyone hoặc @here
-      const isExplicitBotMention = !message.mentions?.everyone && Boolean(
-        client.user?.id && message.mentions?.users?.has(client.user.id)
-      );
-
-      if (mode === 'membership') {
-        // Chế độ Membership: Cho phép dùng ở mọi server & DM, nhưng bắt buộc người dùng là thành viên Server chính
-        const isCallingBot = isDirectMessage || cleanText.startsWith('?') || isExplicitBotMention;
-        if (isCallingBot) {
+      if (intent.kind === 'ai_disabled_dm') {
+        // Trong DM khi AI đang tắt: chỉ phản hồi thông báo AI tắt nếu người dùng có quyền dùng DM
+        if (mode !== 'membership') return;
+        const isMember = await configHelper.isUserInMainGuild(client, message.author.id);
+        if (!isMember) return;
+      } else if (intent.isCallingBot) {
+        if (mode === 'membership') {
+          // Chế độ Membership: Cho phép dùng ở mọi server & DM, nhưng bắt buộc người dùng là thành viên Server chính
           const isMember = await configHelper.isUserInMainGuild(client, message.author.id);
           if (!isMember) {
             const payload = configHelper.createMemberRestrictionPayload();
             return message.reply(payload);
           }
-        }
-      } else {
-        // A. Nếu nhắn tin riêng (DM) nhưng không phải là Master/Admin
-        if (isDirectMessage) {
-          const payload = configHelper.createRestrictionPayload();
-          return message.reply(payload);
-        }
-
-        // B. Nếu ở server không được phép (theo Whitelist/Blacklist) và người dùng tương tác tới Bot (? hoặc @mention đích danh)
-        if (message.guild && !configHelper.isGuildAllowed(message.guild.id)) {
-          const isCallingBot = cleanText.startsWith('?') || isExplicitBotMention;
-          if (isCallingBot) {
+        } else {
+          // A. Nếu nhắn tin riêng (DM) nhưng không phải là Master/Admin
+          if (isDirectMessage) {
             const payload = configHelper.createRestrictionPayload();
             return message.reply(payload);
           }
-          return; // Không tương tác với bot trong server không hợp lệ thì bỏ qua
+
+          // B. Nếu ở server không được phép (theo Whitelist/Blacklist)
+          if (message.guild && !configHelper.isGuildAllowed(message.guild.id)) {
+            const payload = configHelper.createRestrictionPayload();
+            return message.reply(payload);
+          }
         }
       }
     }
 
-    // Danh sách lệnh hợp lệ
-    const allowedCommands = ['stats', 'order', 'bal', 'ah', 'amethyst', 'online', 'ping', 'help', 'lb', 'donate', 'bounty', 'item', 'math', 'ai', 'chat'];
-    const adminCommands = ['help', 'status', 'worker', 'workers', 'proxy', 'proxies', 'proxy5stars', 'p5s', 'admin', 'restart', 'mode', 'render', 'toggle', 'ai', 'tracker', 'track', 'theodoi', 'master', 'failover', 'wispbyte', 'bothost', 'bh', 'thongke'];
-
-    // 2. Kiểm tra xem có phải lệnh game/người dùng hay không
-    // Hỗ trợ: ?stats trong server hoặc stats trong DM
-    let isGameCommand = false;
-    let commandName = '';
-    let commandArgs = [];
-    let showPrefixTip = false;
-
-    if (cleanText.startsWith('?')) {
-      commandArgs = cleanText.slice(1).trim().split(/ +/);
-      commandName = commandArgs.shift()?.toLowerCase();
-      if (allowedCommands.includes(commandName)) {
-        isGameCommand = true;
-        showPrefixTip = !isDirectMessage;
-      }
-    } else if (isDirectMessage && cleanText) {
-      commandArgs = cleanText.split(/ +/);
-      const firstWord = commandArgs.shift()?.toLowerCase();
-      if (allowedCommands.includes(firstWord)) {
-        isGameCommand = true;
-        commandName = firstWord;
-        showPrefixTip = false;
-      }
-    }
+    // 2. Xác định lệnh game/người dùng đã phân tích ở trên
+    const isGameCommand = intent.kind === 'game';
+    const commandName = intent.commandName || '';
+    const commandArgs = intent.commandArgs || [];
+    const showPrefixTip = Boolean(intent.showPrefixTip);
 
     // --- XỬ LÝ LỆNH GAME / NGƯỜI DÙNG ---
     if (isGameCommand) {
@@ -2169,7 +2152,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
         }
       }
 
-      const argStr = commandArgs.join(' ').trim();
+      const argStr = intent.argStr !== undefined ? intent.argStr : commandArgs.join(' ').trim();
       const noArgRequiredCommands = ['ping', 'help', 'lb', 'donate', 'bounty', 'amethyst'];
       if (!noArgRequiredCommands.includes(commandName) && !argStr) {
         const exampleSyntax = `?${commandName} BinhLH`;
@@ -2261,17 +2244,9 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
     // 4. Kiểm tra xem có phải lệnh Quản trị (Admin) hay không
     // BẮT BUỘC phải có tiền tố '!': !status, !restart, !mode, !toggle, !ai on/off, !tracker, v.v. (kể cả trong DM lẫn server)
     // Nếu không có '!', Admin sẽ được đối xử như một người dùng bình thường (được hỏi AI, dùng lệnh game, tính toán,...)
-    let isAdminCommand = false;
-    let command = '';
-    let args = [];
-
-    if (cleanText.startsWith('!')) {
-      args = cleanText.slice(1).trim().split(/ +/);
-      command = args.shift()?.toLowerCase();
-      if (adminCommands.includes(command)) {
-        isAdminCommand = true;
-      }
-    }
+    const isAdminCommand = intent.kind === 'admin';
+    const command = isAdminCommand ? intent.commandName : '';
+    const args = isAdminCommand ? [...(intent.commandArgs || [])] : [];
 
     // --- XỬ LÝ LỆNH ADMIN ---
     if (isAdminCommand) {
@@ -3229,16 +3204,18 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
   // --- LUỒNG 2: TRỢ LÝ AI (ĐỘC LẬP & TÁCH RỜI VỚI LUỒNG LỆNH) ---
   // Kích hoạt khi:
-  // 1. Dùng lệnh tiền tố rõ ràng: ?ai <câu hỏi> (trong guild hoặc DM)
-  // 2. Nhắn trong tin nhắn riêng (DM): ai <câu hỏi>
-  const isAiExplicitCommand = /^\?ai(\s+|$)/i.test(cleanText) ||
-    (isDirectMessage && /^ai(\s+|$)/i.test(cleanText));
-  if (isAiExplicitCommand) {
+  // 1. Dùng lệnh tiền tố rõ ràng: ?ai <câu hỏi> hoặc ?chat <câu hỏi> (trong guild hoặc DM)
+  // 2. Nhắn trong tin nhắn riêng (DM): ai <câu hỏi> hoặc chat <câu hỏi>
+  if (intent.kind === 'ai_disabled_dm') {
+    await message.reply(`⚠️ **Thông báo:** ${global.aiDisableReason || 'Tính năng AI Chat hiện đang tạm tắt.'}`);
+    return;
+  }
+
+  if (intent.kind === 'ai') {
     if (global.isAiChatEnabled === false) {
-      await message.reply(`⚠️ **Thông báo:** ${global.aiDisableReason || 'Tính năng AI Chat hiện đang tạm tắt.'}`);
       return;
     }
-    const promptText = cleanText.replace(/^\??ai\s*/i, '').trim();
+    const promptText = intent.promptText || '';
     if (!promptText) {
       await message.reply('👋 Bạn đã gọi kênh AI! Vui lòng nhập câu hỏi kèm theo. VD: `?ai Cách chế tạo khiên trong Minecraft?` hoặc dùng Slash Command `/ai`.');
       return;
@@ -3246,7 +3223,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
     await handleAiChatMessage(message, promptText);
     analyticsHelper.trackCommandUsage({
       user: message.author,
-      command: 'ai',
+      command: intent.commandName || 'ai',
       source: isDirectMessage ? 'dm' : 'prefix',
       guild: message.guild || null,
       success: true
@@ -3256,34 +3233,9 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
   // --- LUỒNG 3: TÍNH TOÁN TOÁN HỌC THUẦN TÚY (PURE MATH ENGINE) ---
   // 1. Cú pháp tiền tố: ?math <biểu thức>, ?calc <biểu thức>, ?tinh <biểu thức> (hoặc trong DM: math ...)
-  const isMathExplicitCommand = /^\?(math|calc|tinh)(\s+|$)/i.test(cleanText) ||
-    (isDirectMessage && /^(math|calc|tinh)(\s+|$)/i.test(cleanText));
-  if (isMathExplicitCommand) {
-    const mathExpression = cleanText.replace(/^\??(math|calc|tinh)\s*/i, '').trim();
-    await handleMathMessage(message, mathExpression);
-    analyticsHelper.trackCommandUsage({
-      user: message.author,
-      command: 'math',
-      source: isDirectMessage ? 'dm' : 'prefix',
-      guild: message.guild || null,
-      success: true
-    });
-    return;
-  }
-
-  // 2. Tự động nhận dạng phép tính toán học (không cần chữ math):
-  // Hỗ trợ:
-  // - Khi có tiền tố ? (kênh chat hoặc DM): ?12*2, ? 12*2, ?(15+5)*2
-  // - Trong tin nhắn riêng (DM): 12*2, (15 + 25) * 4
-  let mathCandidate = null;
-  if (cleanText.startsWith('?')) {
-    mathCandidate = cleanText.slice(1).trim();
-  } else if (isDirectMessage) {
-    mathCandidate = cleanText.trim();
-  }
-
-  if (mathCandidate && isMathExpression(mathCandidate)) {
-    await handleMathMessage(message, mathCandidate);
+  // 2. Tự động nhận dạng phép tính toán học (không cần chữ math): ?12*2, ? 12*2, ?(15+5)*2 (hoặc trong DM: 12*2)
+  if (intent.kind === 'math_explicit' || intent.kind === 'math_auto') {
+    await handleMathMessage(message, intent.expression || '');
     analyticsHelper.trackCommandUsage({
       user: message.author,
       command: 'math',
