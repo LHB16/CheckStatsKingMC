@@ -528,6 +528,175 @@ function checkServerMaintenance(text) {
          (t.includes('4h30') && t.includes('5h'));
 }
 
+// Parse văn bản Minecraft JSON cho thông báo kick/ban mà vẫn GIỮ nguyên ký tự xuống dòng (\n) và khoảng trắng giữa các mảnh component
+function parseMinecraftReasonText(input) {
+  if (!input) return '';
+
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return parseMinecraftReasonText(JSON.parse(trimmed));
+      } catch (e) {}
+    }
+
+    const firstBrace = input.indexOf('{');
+    const lastBrace = input.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      const prefixText = input.slice(0, firstBrace);
+      const jsonCandidate = input.slice(firstBrace, lastBrace + 1);
+      try {
+        const parsedJson = JSON.parse(jsonCandidate);
+        const innerText = parseMinecraftReasonText(parsedJson);
+        if (innerText) {
+          const joiner = prefixText && !/[\s\n]$/.test(prefixText) && !/^[\s\n]/.test(innerText) ? ' ' : '';
+          return prefixText + joiner + innerText;
+        }
+      } catch (e) {}
+    }
+
+    return input.replace(/\{"color"[^}]*\}/gi, '');
+  }
+
+  if (Array.isArray(input)) {
+    return input.map(item => parseMinecraftReasonText(item)).join('');
+  }
+
+  if (typeof input === 'object') {
+    let result = '';
+
+    if (input.value !== undefined && typeof input.value === 'string') {
+      const valTrimmed = input.value.trim();
+      if (valTrimmed.startsWith('{') || valTrimmed.startsWith('[')) {
+        try {
+          return parseMinecraftReasonText(JSON.parse(valTrimmed));
+        } catch (e) {}
+      }
+      result += input.value;
+    }
+
+    if (input[''] !== undefined) {
+      if (typeof input[''] === 'string') result += input[''];
+      else if (typeof input[''] === 'object' && input[''].value !== undefined) result += parseMinecraftReasonText(input[''].value);
+    }
+
+    if (input.text !== undefined) {
+      if (typeof input.text === 'string') result += input.text;
+      else if (typeof input.text === 'object' && input.text.value !== undefined) result += parseMinecraftReasonText(input.text.value);
+    }
+
+    if (Array.isArray(input.with) && input.with.length > 0 && !result) {
+      result += input.with.map(item => parseMinecraftReasonText(item)).filter(Boolean).join(': ');
+    }
+
+    if (Array.isArray(input.extra)) {
+      result += parseMinecraftReasonText(input.extra);
+    }
+
+    return result.replace(/\{"color".*?\}/gi, '');
+  }
+
+  return String(input).replace(/\{"color".*?\}/gi, '');
+}
+
+// Chuẩn hóa thông báo kick/ban thành nhiều dòng dễ đọc (hoặc 1 dòng ngăn cách bởi " | ")
+// Tự tách các nhãn bị dính chữ từ plugin ban (VD: server!Banned on:, ConsoleReason:, balExpires in:)
+function formatBanOrKickReason(rawText, { singleLine = false } = {}) {
+  if (!rawText) return '';
+  let formatted = cleanMinecraftText(rawText).replace(/\r\n?/g, '\n');
+
+  formatted = formatted.replace(
+    /([^\n])\s*(?:\|\s*)?(?=(?:Banned on|Banned by|Reason|Expires in|Time left|Duration|Appeal|Unban|Lý do|Ly do|Thời hạn|Thoi han|Người cấm|Nguoi cam|Bị cấm bởi|Bi cam boi)\s*:)/gi,
+    '$1\n'
+  );
+
+  const lines = formatted
+    .split('\n')
+    .map(line => line.replace(/[ \t]+/g, ' ').trim())
+    .filter(Boolean);
+
+  return singleLine ? lines.join(' | ') : lines.join('\n');
+}
+
+function isKingMcSystemNotice(text) {
+  if (!text || typeof text !== 'string') return false;
+  const lower = cleanMinecraftText(text).toLowerCase();
+  return (
+    lower.includes('điều này là bị cấm') ||
+    lower.includes('dieu nay la bi cam') ||
+    lower.includes('điều này bị cấm') ||
+    lower.includes('dieu nay bi cam')
+  );
+}
+
+function checkBanNotice(text, { fromKick = false } = {}) {
+  if (!text || typeof text !== 'string') return false;
+  if (isKingMcSystemNotice(text)) return false;
+
+  const lower = cleanMinecraftText(text).toLowerCase();
+  if (!lower) return false;
+
+  const hasStrongBanSignature =
+    lower.includes('you are banned') ||
+    lower.includes('banned from this server') ||
+    lower.includes('you have been banned') ||
+    lower.includes('permanently banned') ||
+    lower.includes('temporarily banned') ||
+    lower.includes('banned on:') ||
+    lower.includes('banned by:') ||
+    lower.includes('bị cấm') ||
+    lower.includes('bi cam') ||
+    lower.includes('bị ban') ||
+    lower.includes('bi ban') ||
+    lower.includes('phạt cấm') ||
+    lower.includes('phat cam') ||
+    lower.includes('blacklisted') ||
+    (lower.includes('permanently') && /\bban(?:ned)?\b/i.test(lower));
+
+  if (hasStrongBanSignature) return true;
+  if (fromKick && /\bban(?:ned)?\b/i.test(lower)) return true;
+  return false;
+}
+
+function checkClusterRejectNotice(text) {
+  if (!text || typeof text !== 'string') return false;
+  if (isKingMcSystemNotice(text)) return false;
+
+  const lower = cleanMinecraftText(text).toLowerCase();
+  if (!lower) return false;
+
+  // Bỏ qua thông báo chuyển cụm/đăng nhập bình thường
+  if (
+    lower.includes('đang kết nối') ||
+    lower.includes('dang ket noi') ||
+    lower.includes('connecting to') ||
+    lower.includes('đăng nhập thành công') ||
+    lower.includes('dang nhap thanh cong') ||
+    lower.includes('đăng ký thành công') ||
+    lower.includes('dang ky thanh cong')
+  ) {
+    return false;
+  }
+
+  return (
+    lower.includes('unable to connect') ||
+    lower.includes('could not connect') ||
+    lower.includes('kicked whilst connecting') ||
+    lower.includes('kicked from') ||
+    lower.includes('không thể kết nối') ||
+    lower.includes('khong the ket noi') ||
+    lower.includes('không thể vào') ||
+    lower.includes('khong the vao') ||
+    lower.includes('bị kick') ||
+    lower.includes('bi kick') ||
+    lower.includes('you are not whitelisted') ||
+    lower.includes('server is full') ||
+    lower.includes('máy chủ đã đầy') ||
+    lower.includes('may chu da day') ||
+    /\blogin_\d+\s*:/i.test(lower)
+  );
+}
+
 function isNetworkTransportError(text) {
   if (!text) return false;
   const lower = String(text).toLowerCase();
@@ -596,6 +765,11 @@ class PersistentBot extends EventEmitter {
     this.isIpLimited = false;
     this.isMaintenanceKick = false;
     this.antiSpamDelayMs = 0;
+    this.lastClusterSelectAt = 0;
+    this.lastClusterSelectSlot = null;
+    this.pendingChatBan = null;
+    this.pendingClusterReject = null;
+    this.lastClusterRejectAlert = { text: '', at: 0 };
 
     // Mặc định ẩn spam [MC-Bot Chat] trên môi trường Wispbyte (/home/container) hoặc khi bật HIDE_CHAT_LOG=true
     const isWispbyteEnv = process.env.IS_WISPBYTE === 'true' || require('fs').existsSync('/home/container');
@@ -742,6 +916,7 @@ class PersistentBot extends EventEmitter {
       clearTimeout(this.reconnectTimeout);
       this.reconnectTimeout = null;
     }
+    this.clearPendingNoticeBuffers();
     this.clearAllTimers();
 
     this.fastReconnectOnce = false;
@@ -850,6 +1025,9 @@ class PersistentBot extends EventEmitter {
     this.isIpLimited = false;
     this.isMaintenanceKick = false;
     this.antiSpamDelayMs = 0;
+    this.clearPendingNoticeBuffers();
+    this.lastClusterSelectAt = 0;
+    this.lastClusterSelectSlot = null;
     this.consecutiveProxyErrors = 0;
     this.lastProxyError = '';
     this.connectSeq++;
@@ -902,7 +1080,10 @@ class PersistentBot extends EventEmitter {
       clearTimeout(this.reconnectTimeout);
       this.reconnectTimeout = null;
     }
+    this.clearPendingNoticeBuffers();
     this.clearAllTimers();
+    this.lastClusterSelectAt = 0;
+    this.lastClusterSelectSlot = null;
     this.fastReconnectOnce = false;
     this.suppressNextDisconnectAlert = false;
     this.isBotOnline = false;
@@ -1130,54 +1311,88 @@ class PersistentBot extends EventEmitter {
     botRef.on('kicked', (reason) => {
       if (this.bot !== botRef) return;
       const rawReasonStr = typeof reason === 'string' ? reason : JSON.stringify(reason);
-      const parsedReason = parseMinecraftJSON(reason) || rawReasonStr;
-      const cleanReason = cleanMinecraftText(parsedReason).replace(/\s*\n\s*/g, ' | ') || cleanMinecraftText(rawReasonStr);
+      const parsedReason = parseMinecraftReasonText(reason) || parseMinecraftJSON(reason) || rawReasonStr;
+      const formattedMultiline = formatBanOrKickReason(parsedReason, { singleLine: false }) || formatBanOrKickReason(rawReasonStr, { singleLine: false });
+      const cleanReason = formatBanOrKickReason(parsedReason, { singleLine: true }) || cleanMinecraftText(rawReasonStr);
       console.warn(`[MC-Bot] Bị kick: ${cleanReason}`);
 
-      const lowerReason = (cleanReason + ' ' + rawReasonStr).toLowerCase();
+      const inClusterWindow = this.isInClusterSelectWindow(15000);
+      const selectedSlot = inClusterWindow ? this.lastClusterSelectSlot : null;
+
+      // Hủy buffer chat chờ để tránh gửi trùng DM với sự kiện kick hiện tại
+      let mergedMultiline = formattedMultiline;
+      let mergedSingleLine = cleanReason;
+      if (this.pendingChatBan || this.pendingClusterReject) {
+        const extraLines = [
+          ...(this.pendingChatBan?.lines || []),
+          ...(this.pendingClusterReject?.lines || [])
+        ].filter(line => line && !cleanReason.toLowerCase().includes(line.toLowerCase()));
+        this.clearPendingNoticeBuffers();
+        if (extraLines.length > 0) {
+          const combinedRaw = [formattedMultiline, ...extraLines].filter(Boolean).join('\n');
+          mergedMultiline = formatBanOrKickReason(combinedRaw, { singleLine: false });
+          mergedSingleLine = formatBanOrKickReason(combinedRaw, { singleLine: true });
+        }
+      }
+
+      const lowerReason = (mergedSingleLine + ' ' + rawReasonStr).toLowerCase();
       if (connState) {
         if (lowerReason.includes('timed out') || lowerReason.includes('readtimeoutexception')) {
-          if (!connState.networkErrorMsg) connState.networkErrorMsg = `Server kick timeout: ${cleanReason}`;
+          if (!connState.networkErrorMsg) connState.networkErrorMsg = `Server kick timeout: ${mergedSingleLine}`;
         } else {
           connState.serverKicked = true;
         }
       }
       if (checkServerMaintenance(lowerReason)) {
-        console.warn(`[MC-Bot] 🛠️ Máy chủ KingMC đang bảo trì định kỳ. Giãn cách 10 phút mới kết nối lại: ${cleanReason}`);
+        console.warn(`[MC-Bot] 🛠️ Máy chủ KingMC đang bảo trì định kỳ. Giãn cách 10 phút mới kết nối lại: ${mergedSingleLine}`);
         this.isMaintenanceKick = true;
-        this.emit('notifyAdmin', `🛠️ **Worker [\`${this.credentials.username}\`]** bị kick do máy chủ bảo trì: \`${cleanReason}\`\n⏳ Sẽ tự động chờ **10 phút** trước khi kết nối lại.`);
+        this.emit('notifyAdmin', `🛠️ **Worker [\`${this.credentials.username}\`]** bị kick do máy chủ bảo trì: \`${mergedSingleLine}\`\n⏳ Sẽ tự động chờ **10 phút** trước khi kết nối lại.`);
       } else if (checkIpLimit(lowerReason)) {
-        console.warn(`[MC-Bot] 🚨 ĐÃ PHÁT HIỆN BỊ KICK DO GIỚI HẠN IP: ${cleanReason}`);
+        console.warn(`[MC-Bot] 🚨 ĐÃ PHÁT HIỆN BỊ KICK DO GIỚI HẠN IP: ${mergedSingleLine}`);
         this.isIpLimited = true;
         this.emit('ipLimitDetected', {
           username: this.credentials.username,
-          reason: cleanReason,
+          reason: mergedSingleLine,
           proxy: this.proxyConfig
         });
-        this.emit('notifyAdmin', `🚨 **Worker [\`${this.credentials.username}\`]** bị kick do giới hạn IP KingMC: \`${cleanReason}\`${this.proxyConfig ? `\n🌐 Proxy: \`${this.proxyConfig.maskedUrl}\`` : ''}`);
-      } else if (lowerReason.includes('ban') || lowerReason.includes('banned') || lowerReason.includes('bị cấm') || lowerReason.includes('bi cam') || lowerReason.includes('bị ban') || lowerReason.includes('bi ban')) {
+        this.emit('notifyAdmin', `🚨 **Worker [\`${this.credentials.username}\`]** bị kick do giới hạn IP KingMC: \`${mergedSingleLine}\`${this.proxyConfig ? `\n🌐 Proxy: \`${this.proxyConfig.maskedUrl}\`` : ''}`);
+      } else if (checkBanNotice(mergedSingleLine, { fromKick: true }) || checkBanNotice(rawReasonStr, { fromKick: true })) {
         const oldName = this.credentials.username;
         const newName = generateRandomUsername(10);
         this.credentials.username = newName;
+        this.suppressNextDisconnectAlert = true;
         this.emit('banDetected', {
           oldUsername: oldName,
           newUsername: newName,
           password: this.credentials.password,
-          reason: cleanReason
+          reason: mergedMultiline || mergedSingleLine,
+          rawReason: mergedSingleLine,
+          source: inClusterWindow ? 'cluster_slot_kick' : 'server_kick',
+          slot: selectedSlot,
+          proxy: this.getProxyInfo()
         });
       } else {
-        const spamMatch = cleanReason.match(/(?:chờ|cho|wait)\s*(\d+)\s*(?:giây|giay|s)/i);
+        const spamMatch = mergedSingleLine.match(/(?:chờ|cho|wait)\s*(\d+)\s*(?:giây|giay|s)/i);
         if (spamMatch && (lowerReason.includes('spam') || lowerReason.includes('vào lại'))) {
           const waitSec = parseInt(spamMatch[1], 10);
           this.antiSpamDelayMs = (waitSec + 3) * 1000;
           console.warn(`[MC-Bot] ⏳ Phát hiện Anti-Spam từ server. Chờ ${waitSec + 3} giây trước khi kết nối lại...`);
         }
-        this.emit('notifyAdmin', `⚠️ **Worker [\`${this.credentials.username}\`]** bị kick khỏi server! Lý do: \`${cleanReason}\``);
+        const slotNote = inClusterWindow && selectedSlot !== null ? ` (lúc chọn cụm slot ${selectedSlot})` : '';
+        const safeKickBlock = String(mergedMultiline || mergedSingleLine).replace(/```/g, "'''").slice(0, 1200);
+        this.emit('notifyAdmin', `⚠️ **Worker [\`${this.credentials.username}\`]** bị kick khỏi server${slotNote}!\n\`\`\`\n${safeKickBlock}\n\`\`\``);
       }
     });
 
     botRef.on('end', (reason) => {
       if (this.bot !== botRef || this.isPaused) return;
+      // Nếu server vừa gửi tin chat báo Ban/từ chối cụm rồi đóng socket ngay trước khi timer gom dòng kịp chạy -> xả ngay để không mất cảnh báo
+      if (this.pendingChatBan) {
+        this.flushPendingChatBan({ disconnect: false });
+      }
+      if (this.pendingClusterReject) {
+        this.flushPendingClusterReject();
+      }
       this.isBotOnline = false;
       this.isReady = false;
       this.hasSocketAttached = false;
@@ -1313,28 +1528,47 @@ class PersistentBot extends EventEmitter {
     });
 
       // Lắng nghe tin nhắn từ server để tự động đăng nhập & phát hiện bị đá ra lobby / bị ban
-    this.bot.on('message', (jsonMsg) => {
+    botRef.on('message', (jsonMsg) => {
+      if (this.bot !== botRef) return;
       const msgText = jsonMsg.toString();
       const cleanMsg = cleanMinecraftText(msgText);
       const lowerMsg = cleanMsg.toLowerCase();
+      if (!cleanMsg) return;
 
-      // Luôn hiển thị các thông báo sảnh / đăng nhập quan trọng ngay cả khi đã bật HIDE_CHAT_LOG (/tatchat)
+      const inClusterWindow = this.isInClusterSelectWindow(15000);
+
+      // Luôn hiển thị các thông báo sảnh / đăng nhập / kick / ban quan trọng ngay cả khi đã bật HIDE_CHAT_LOG (/tatchat)
       const isImportantAuthMsg =
         lowerMsg.includes('sảnh') ||
         lowerMsg.includes('đăng nhập') ||
         lowerMsg.includes('đăng ký') ||
         lowerMsg.includes('kingmc.vn') ||
-        lowerMsg.includes('xác minh');
+        lowerMsg.includes('xác minh') ||
+        lowerMsg.includes('banned') ||
+        lowerMsg.includes('bị cấm') ||
+        lowerMsg.includes('bị ban') ||
+        lowerMsg.includes('bị kick') ||
+        lowerMsg.includes('kicked') ||
+        lowerMsg.includes('unable to connect') ||
+        lowerMsg.includes('không thể kết nối') ||
+        lowerMsg.includes('expires in') ||
+        /\blogin_\d+\s*:/i.test(lowerMsg);
 
-      if (this.showChatLog || isImportantAuthMsg) {
+      if (this.showChatLog || isImportantAuthMsg || this.pendingChatBan || this.pendingClusterReject) {
         console.log(`[MC-Bot Chat] ${cleanMsg}`);
       }
       
       // Bỏ qua các thông báo hệ thống / nội quy mặc định của KingMC
-      const isSystemNotice = lowerMsg.includes('điều này là bị cấm') || 
-                             lowerMsg.includes('dieu nay la bi cam') || 
-                             lowerMsg.includes('điều này bị cấm') || 
-                             lowerMsg.includes('dieu nay bi cam');
+      const isSystemNotice = isKingMcSystemNotice(cleanMsg);
+      const isLikelyPlayerChat =
+        (cleanMsg.includes('<') && cleanMsg.includes('>')) ||
+        (this.isReady && /\s*[»›]\s*/.test(cleanMsg));
+
+      // Nếu đang gom các dòng chi tiết kế tiếp của một thông báo Ban nhiều dòng (VD: Banned on / Banned by / Reason / Expires in)
+      if (this.pendingChatBan && !isLikelyPlayerChat && !isSystemNotice) {
+        this.queueChatBanLine(cleanMsg, { inClusterWindow });
+        return;
+      }
       
       // 0. Kiểm tra xem có phải thông báo máy chủ bảo trì không
       if (checkServerMaintenance(lowerMsg)) {
@@ -1345,6 +1579,7 @@ class PersistentBot extends EventEmitter {
       // 1. Kiểm tra xem có phải thông báo giới hạn IP hoặc cấm IP không
       if (checkIpLimit(lowerMsg)) {
         console.warn(`[MC-Bot] 🚨 ĐÃ PHÁT HIỆN GIỚI HẠN IP HOẶC BỊ CẤM IP: ${cleanMsg}`);
+        this.clearPendingNoticeBuffers();
         this.isIpLimited = true;
         this.emit('ipLimitDetected', { 
           username: this.credentials.username, 
@@ -1356,25 +1591,29 @@ class PersistentBot extends EventEmitter {
         return;
       }
 
-      // 2. Kiểm tra xem có tin nhắn báo bị ban hay không
-      if (!isSystemNotice && (lowerMsg.includes('ban') || lowerMsg.includes('banned') || lowerMsg.includes('bị cấm') || lowerMsg.includes('bi cam') || lowerMsg.includes('bị ban') || lowerMsg.includes('bi ban'))) {
-        if (lowerMsg.includes('permanently') || lowerMsg.includes('bị cấm') || lowerMsg.includes('bị ban') || lowerMsg.includes('phạt cấm') || lowerMsg.includes('you are banned')) {
-          console.warn(`[MC-Bot] 🚨 ĐÃ PHÁT HIỆN THÔNG BÁO BỊ BAN: ${cleanMsg}`);
-          
-          const oldName = this.credentials.username;
-          // Random tên 100% (độ dài ngẫu nhiên từ 8 - 14 ký tự)
-          const newName = generateRandomUsername(Math.floor(Math.random() * 7) + 8);
-          this.credentials.username = newName;
-          
-          this.emit('banDetected', { 
-             oldUsername: oldName,
-             newUsername: newName,
-             password: this.credentials.password,
-             reason: cleanMsg 
-          });
-          
-          if (this.bot) this.bot.end('Reconnecting due to ban');
+      // 2. Kiểm tra xem có tin nhắn báo bị ban hay không (bao gồm cả chat nhiều dòng khi chọn cụm slot 24)
+      if (!isSystemNotice && !isLikelyPlayerChat && checkBanNotice(cleanMsg, { fromKick: false })) {
+        if (this.pendingClusterReject) {
+          const priorLines = this.pendingClusterReject.lines || [];
+          const priorSlot = this.pendingClusterReject.slot;
+          clearTimeout(this.pendingClusterReject.timer);
+          this.pendingClusterReject = null;
+          for (const prevLine of priorLines) {
+            this.queueChatBanLine(prevLine, { inClusterWindow: inClusterWindow || priorSlot !== null, forcedSlot: priorSlot });
+          }
         }
+        this.queueChatBanLine(cleanMsg, { inClusterWindow });
+        return;
+      }
+
+      // 2b. Đang trong cửa sổ chọn cụm slot 24: bắt thêm các tin nhắn chat từ chối / kick chuyển cụm khác
+      if (this.pendingClusterReject && !isLikelyPlayerChat && !isSystemNotice) {
+        this.queueClusterRejectLine(cleanMsg);
+        return;
+      }
+      if (inClusterWindow && !isSystemNotice && !isLikelyPlayerChat && checkClusterRejectNotice(cleanMsg)) {
+        this.queueClusterRejectLine(cleanMsg);
+        return;
       }
 
       // Khi server báo đã đăng nhập/đăng ký thành công ở Sảnh và bot chưa sẵn sàng trong KingSMP
@@ -1708,6 +1947,142 @@ class PersistentBot extends EventEmitter {
     }, delay);
   }
 
+  clearPendingNoticeBuffers() {
+    if (this.pendingChatBan && this.pendingChatBan.timer) {
+      clearTimeout(this.pendingChatBan.timer);
+    }
+    this.pendingChatBan = null;
+
+    if (this.pendingClusterReject && this.pendingClusterReject.timer) {
+      clearTimeout(this.pendingClusterReject.timer);
+    }
+    this.pendingClusterReject = null;
+  }
+
+  isInClusterSelectWindow(windowMs = 15000) {
+    return !this.isReady && this.lastClusterSelectAt > 0 && (Date.now() - this.lastClusterSelectAt <= windowMs);
+  }
+
+  queueChatBanLine(line, { inClusterWindow = false, forcedSlot = null } = {}) {
+    const cleanedLine = cleanMinecraftText(line);
+    if (!cleanedLine) return;
+
+    if (!this.pendingChatBan) {
+      const slot = forcedSlot !== null ? forcedSlot : (inClusterWindow ? this.lastClusterSelectSlot : null);
+      this.pendingChatBan = {
+        lines: [cleanedLine],
+        source: slot !== null || inClusterWindow ? 'cluster_slot_chat' : 'server_chat',
+        slot,
+        startedAt: Date.now(),
+        timer: null
+      };
+    } else if (!this.pendingChatBan.lines.includes(cleanedLine)) {
+      this.pendingChatBan.lines.push(cleanedLine);
+    }
+
+    if (this.pendingChatBan.timer) {
+      clearTimeout(this.pendingChatBan.timer);
+      this.pendingChatBan.timer = null;
+    }
+
+    const elapsed = Date.now() - this.pendingChatBan.startedAt;
+    const delayMs = elapsed >= 1200 ? 0 : Math.min(600, 1200 - elapsed);
+    this.pendingChatBan.timer = setTimeout(() => {
+      this.flushPendingChatBan({ disconnect: true });
+    }, delayMs);
+  }
+
+  flushPendingChatBan({ disconnect = true } = {}) {
+    if (!this.pendingChatBan) return;
+    const pending = this.pendingChatBan;
+    if (pending.timer) clearTimeout(pending.timer);
+    this.pendingChatBan = null;
+
+    const combinedRaw = pending.lines.join('\n');
+    const formattedMultiline = formatBanOrKickReason(combinedRaw, { singleLine: false }) || combinedRaw;
+    const singleLineReason = formatBanOrKickReason(combinedRaw, { singleLine: true }) || combinedRaw;
+    const slotTag = pending.slot !== null ? ` (chọn cụm slot ${pending.slot})` : '';
+
+    console.warn(`[MC-Bot] 🚨 ĐÃ PHÁT HIỆN THÔNG BÁO BỊ BAN${slotTag}: ${singleLineReason}`);
+
+    const oldName = this.credentials.username;
+    const newName = generateRandomUsername(Math.floor(Math.random() * 7) + 8);
+    this.credentials.username = newName;
+    this.suppressNextDisconnectAlert = true;
+
+    this.emit('banDetected', {
+      oldUsername: oldName,
+      newUsername: newName,
+      password: this.credentials.password,
+      reason: formattedMultiline,
+      rawReason: singleLineReason,
+      source: pending.source,
+      slot: pending.slot,
+      proxy: this.getProxyInfo()
+    });
+
+    if (disconnect && this.bot) {
+      try {
+        this.bot.end('Reconnecting due to ban');
+      } catch (e) {}
+    }
+  }
+
+  queueClusterRejectLine(line) {
+    const cleanedLine = cleanMinecraftText(line);
+    if (!cleanedLine) return;
+
+    if (!this.pendingClusterReject) {
+      this.pendingClusterReject = {
+        lines: [cleanedLine],
+        slot: this.lastClusterSelectSlot,
+        startedAt: Date.now(),
+        timer: null
+      };
+    } else if (!this.pendingClusterReject.lines.includes(cleanedLine)) {
+      this.pendingClusterReject.lines.push(cleanedLine);
+    }
+
+    if (this.pendingClusterReject.timer) {
+      clearTimeout(this.pendingClusterReject.timer);
+      this.pendingClusterReject.timer = null;
+    }
+
+    const elapsed = Date.now() - this.pendingClusterReject.startedAt;
+    const delayMs = elapsed >= 1200 ? 0 : Math.min(600, 1200 - elapsed);
+    this.pendingClusterReject.timer = setTimeout(() => {
+      this.flushPendingClusterReject();
+    }, delayMs);
+  }
+
+  flushPendingClusterReject() {
+    if (!this.pendingClusterReject) return;
+    const pending = this.pendingClusterReject;
+    if (pending.timer) clearTimeout(pending.timer);
+    this.pendingClusterReject = null;
+
+    const combinedRaw = pending.lines.join('\n');
+    const formattedMultiline = formatBanOrKickReason(combinedRaw, { singleLine: false }) || combinedRaw;
+    const singleLineReason = formatBanOrKickReason(combinedRaw, { singleLine: true }) || combinedRaw;
+    if (!singleLineReason) return;
+
+    // Chống spam DM nếu bot lặp lại chu kỳ click slot 24 và nhận cùng 1 lỗi trong vòng 60 giây
+    const now = Date.now();
+    if (this.lastClusterRejectAlert.text === singleLineReason && now - this.lastClusterRejectAlert.at < 60000) {
+      return;
+    }
+    this.lastClusterRejectAlert = { text: singleLineReason, at: now };
+
+    console.warn(`[MC-Bot] ⚠️ Chat từ chối/kick khi chọn cụm slot ${pending.slot ?? 24}: ${singleLineReason}`);
+    this.emit('clusterRejectDetected', {
+      username: this.credentials.username,
+      reason: formattedMultiline,
+      rawReason: singleLineReason,
+      slot: pending.slot ?? 24,
+      proxy: this.getProxyInfo()
+    });
+  }
+
   clearAllTimers() {
     this.afkRoutineRunning = false;
     this.menuRoutineSeq++;
@@ -1889,6 +2264,8 @@ class PersistentBot extends EventEmitter {
       }
 
       console.log(`[MC-Bot] 🎯 Đã mở GUI menu. Đang click slot ${smpSlot} (KingSMP)...`);
+      this.lastClusterSelectAt = Date.now();
+      this.lastClusterSelectSlot = smpSlot;
       try {
         this.bot.clickWindow(smpSlot, 0, 0);
       } catch (e) {
@@ -2080,6 +2457,8 @@ class PersistentBot extends EventEmitter {
       }
       
       this.isReady = true;
+      this.lastClusterSelectAt = 0;
+      this.lastClusterSelectSlot = null;
       this.consecutiveProxyErrors = 0;
       this.lastProxyError = '';
       if (this._activeConnState) {
@@ -3251,7 +3630,11 @@ PersistentBot._helpers = {
   extractLoreFromNbt,
   isMainLeaderboardMenuWindow,
   isTopPlayersLeaderboardWindow,
-  parseLeaderboardWindowPlayers
+  parseLeaderboardWindowPlayers,
+  parseMinecraftReasonText,
+  formatBanOrKickReason,
+  checkBanNotice,
+  checkClusterRejectNotice
 };
 
 module.exports = PersistentBot;

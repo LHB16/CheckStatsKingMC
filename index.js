@@ -556,12 +556,71 @@ if (BOT_ROLE === 'worker' || BOT_ROLE === 'standalone') {
     }
   });
 
-  // Tự động lưu lại tài khoản mới nếu Bot bị Ban trong game và tự đổi tên
-  localMcBot.on('banDetected', () => {
+  const getLocalWorkerDisplayLabel = () => {
+    if (BOT_ROLE === 'standalone') return 'Standalone-Local';
+    if (SATELLITE_MODE) return SATELLITE_WORKER_NAME;
+    return (process.env.RENDER_SERVICE_NAME || process.env.WORKER_NAME || SATELLITE_WORKER_NAME || 'Worker').trim();
+  };
+
+  // Tự động lưu lại tài khoản mới và gửi DM cảnh báo về Admin (qua Master nếu là Worker) khi Bot bị Ban
+  localMcBot.on('banDetected', (data = {}) => {
+    const oldUsername = data.oldUsername || 'N/A';
+    const newUsername = data.newUsername || localMcBot?.credentials?.username || 'N/A';
+    const password = data.password || localMcBot?.credentials?.password || '';
+    const reasonText = data.reason || data.rawReason || 'Không rõ lý do';
+    const source = data.source || '';
+    const slot = data.slot;
+    const proxyInfo = data.proxy || (localMcBot.getProxyInfo ? localMcBot.getProxyInfo() : null);
+
     if (localMcBot && localMcBot.credentials) {
       console.log(`[Worker] 💾 Đã lưu tài khoản Bot mới sau khi bị Ban: [${localMcBot.credentials.username}]`);
       saveBotCredentials(localMcBot.credentials, true);
     }
+
+    const contextMap = {
+      cluster_slot_kick: `Bị kick lúc chọn cụm slot ${slot ?? 24}`,
+      cluster_slot_chat: `Chat lúc chọn cụm slot ${slot ?? 24}`,
+      server_kick: 'Bị kick từ server',
+      server_chat: 'Phát hiện qua chat server'
+    };
+    const contextLabel = contextMap[source] || 'Phát hiện bị Ban/Kick';
+    const workerLabel = getLocalWorkerDisplayLabel();
+    const proxyText = proxyInfo?.maskedUrl || 'Trực tiếp (Direct)';
+    const safeReason = String(reasonText).replace(/```/g, "'''").slice(0, 1200);
+
+    console.warn(`[${workerLabel}] 🚨 Phát hiện bot bị BAN (${contextLabel}). Cũ: ${oldUsername}, Mới: ${newUsername}`);
+
+    const banMessage =
+      `🚨 **CẢNH BÁO BAN / KICK WORKER** 🚨\n` +
+      `• **Worker**: \`${workerLabel}\`\n` +
+      `• **Ngữ cảnh**: ${contextLabel}\n` +
+      `• **Bot cũ**: \`${oldUsername}\` ➔ **Bot mới**: \`${newUsername}\`\n` +
+      `• **Mật khẩu**: ||${password || 'N/A'}||\n` +
+      `• **Proxy**: \`${proxyText}\`\n` +
+      `• **Nội dung server báo**:\n\`\`\`\n${safeReason}\n\`\`\`\n` +
+      `⏳ Hệ thống đã tự đổi tài khoản mới và đang lên lịch kết nối lại.`;
+
+    localMcBot.emit('notifyAdmin', banMessage);
+  });
+
+  // Báo về DM Admin khi Worker nhận tin chat từ chối/kick lúc chọn cụm slot 24
+  localMcBot.on('clusterRejectDetected', (data = {}) => {
+    const username = data.username || localMcBot?.credentials?.username || 'N/A';
+    const slot = data.slot ?? 24;
+    const reasonText = data.reason || data.rawReason || 'Không rõ lý do';
+    const proxyInfo = data.proxy || (localMcBot.getProxyInfo ? localMcBot.getProxyInfo() : null);
+    const workerLabel = getLocalWorkerDisplayLabel();
+    const proxyText = proxyInfo?.maskedUrl || 'Trực tiếp (Direct)';
+    const safeReason = String(reasonText).replace(/```/g, "'''").slice(0, 1200);
+
+    const rejectMessage =
+      `⚠️ **CẢNH BÁO CHỌN CỤM SLOT ${slot} THẤT BẠI** ⚠️\n` +
+      `• **Worker**: \`${workerLabel}\`\n` +
+      `• **Tài khoản Bot**: \`${username}\`\n` +
+      `• **Proxy**: \`${proxyText}\`\n` +
+      `• **Chat từ server**:\n\`\`\`\n${safeReason}\n\`\`\``;
+
+    localMcBot.emit('notifyAdmin', rejectMessage);
   });
 
   // Đồng bộ lưu tài khoản khi đổi tên / mật khẩu hoặc yêu cầu đồng bộ trước lúc restart
@@ -577,27 +636,55 @@ if (BOT_ROLE === 'worker' || BOT_ROLE === 'standalone') {
   });
   
   localMcBot.on('notifyAdmin', async (message) => {
-    const MASTER_URL = await getEffectiveMasterUrl();
+    if (!message) return;
     if (BOT_ROLE === 'standalone' && global.globalDiscordClient && ADMIN_ID) {
       try {
         const adminUser = await global.globalDiscordClient.users.fetch(ADMIN_ID);
-        if (adminUser) adminUser.send(message);
-      } catch (e) {}
-    } else if (MASTER_URL) {
-      const targetUrl = new URL('/api/notify', MASTER_URL);
-      const transport = targetUrl.protocol === 'https:' ? require('https') : require('http');
-      const reqNotify = transport.request(targetUrl.href, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-worker-secret': WORKER_SECRET || ''
+        if (adminUser) await safeSend(adminUser, message);
+      } catch (e) {
+        console.error(`[Standalone] Không thể gửi DM notify cho Admin: ${e.message}`);
+      }
+      return;
+    }
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const masterUrl = await getEffectiveMasterUrl();
+      if (!masterUrl) {
+        if (BOT_ROLE === 'worker') {
+          console.log(`[Worker-Notify] Cần thông báo nhưng thiếu MASTER_URL: ${message}`);
         }
-      });
-      reqNotify.on('error', (err) => console.error(`[Worker] Lỗi gửi notify về Master: ${err.message}`));
-      reqNotify.write(JSON.stringify({ message }));
-      reqNotify.end();
-    } else if (BOT_ROLE === 'worker') {
-      console.log(`[Worker-Notify] Cần thông báo nhưng thiếu MASTER_URL: ${message}`);
+        return;
+      }
+
+      try {
+        const targetUrl = new URL('/api/notify', masterUrl).href;
+        const res = await fetch(targetUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-worker-secret': WORKER_SECRET || ''
+          },
+          body: JSON.stringify({ message }),
+          signal: AbortSignal.timeout(8000)
+        });
+        if (res.ok) return;
+
+        const errBody = await res.text().catch(() => '');
+        console.warn(`[Worker] ⚠️ Gửi notify về Master [${masterUrl}] thất bại (HTTP ${res.status}): ${errBody.slice(0, 200)}`);
+        if (attempt === 1 && (res.status === 503 || res.status >= 500)) {
+          cachedLeaderMasterUrl = '';
+          lastMasterProbeTime = 0;
+          continue;
+        }
+        return;
+      } catch (err) {
+        console.error(`[Worker] Lỗi gửi notify về Master [${masterUrl}] (lần ${attempt}): ${err.message}`);
+        if (attempt === 1) {
+          cachedLeaderMasterUrl = '';
+          lastMasterProbeTime = 0;
+          continue;
+        }
+      }
     }
   });
 
@@ -1324,14 +1411,24 @@ const server = http.createServer(async (req, res) => {
     req.on('data', chunk => body += chunk);
     req.on('end', async () => {
       try {
-        const payload = JSON.parse(body);
+        const payload = JSON.parse(body || '{}');
         const { message } = payload;
-        if (global.globalDiscordClient && ADMIN_ID && message) {
+        if (!message) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ success: false, error: 'Thiếu nội dung message' }));
+        }
+        if (!global.globalDiscordClient || !global.globalDiscordClient.isReady()) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ success: false, standby: true, error: 'Master Discord client chưa sẵn sàng hoặc đang ở chế độ Standby' }));
+        }
+        if (ADMIN_ID) {
           try {
             const adminUser = await global.globalDiscordClient.users.fetch(ADMIN_ID);
-            if (adminUser) adminUser.send(message);
-          } catch(e) {
+            if (adminUser) await safeSend(adminUser, message);
+          } catch (e) {
             console.error('Không thể gửi DM notify:', e.message);
+            res.writeHead(502, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, error: e.message }));
           }
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1900,25 +1997,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
   
   global.globalDiscordClient = client;
 
-  if (localMcBot) {
-    localMcBot.on('banDetected', async (data) => {
-      const { oldUsername, newUsername, password, reason } = data;
-      console.warn(`[Index] Phát hiện bot bị BAN. Cũ: ${oldUsername}, Mới: ${newUsername}`);
-      
-      if (ADMIN_ID) {
-         try {
-           const adminUser = await client.users.fetch(ADMIN_ID);
-           if (adminUser) {
-             adminUser.send(`🚨 **CẢNH BÁO BAN TÀI KHOẢN** 🚨\n- **Bot cũ**: \`${oldUsername}\`\n- **Mật khẩu**: ||${password}||\n- **Lý do quét được**: \`${reason}\`\n- **Tên bot mới (đã tự động đổi)**: \`${newUsername}\`\nHệ thống đang tự động khởi động lại worker này.`);
-           }
-         } catch(e) {
-           console.error('Không thể gửi DM cho Admin:', e);
-         }
-      } else {
-         sendBanAlert(client, oldUsername, reason);
-      }
-    });
-  }
+  // Lưu ý: Sự kiện localMcBot.on('banDetected') đã được xử lý thống nhất tại khối khởi tạo localMcBot (đẩy qua notifyAdmin cho cả Worker và Standalone, tránh gửi trùng DM).
 
   const commandHandler = new CommandHandler(client, queueDispatcher);
   commandHandler.loadCommands();
