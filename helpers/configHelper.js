@@ -20,6 +20,8 @@ const CONFIG_PATH = path.join(__dirname, '../config.json');
 const defaultConfig = {
   displayMode: 'text',
   trackerEnabled: true,
+  isBotMaintenance: false,
+  maintenanceMessage: '',
   restrictionMode: 'whitelist', // 'whitelist' | 'blacklist' | 'membership' | 'none'
   mainGuildId: '1515285801091731517',
   whitelistGuildIds: ['1515285801091731517'],
@@ -63,6 +65,12 @@ function loadLocalConfig() {
       if (typeof merged.trackerEnabled !== 'boolean') {
         merged.trackerEnabled = true;
       }
+      if (typeof merged.isBotMaintenance !== 'boolean') {
+        merged.isBotMaintenance = false;
+      }
+      if (typeof merged.maintenanceMessage !== 'string') {
+        merged.maintenanceMessage = '';
+      }
 
       return merged;
     }
@@ -103,6 +111,12 @@ async function syncFromMongo() {
         merged.blacklistGuildIds = normalizeIds(merged.blacklistGuildIds);
         if (typeof merged.trackerEnabled !== 'boolean') {
           merged.trackerEnabled = true;
+        }
+        if (typeof merged.isBotMaintenance !== 'boolean') {
+          merged.isBotMaintenance = false;
+        }
+        if (typeof merged.maintenanceMessage !== 'string') {
+          merged.maintenanceMessage = '';
         }
         currentConfig = merged;
         saveLocalConfig(currentConfig);
@@ -235,6 +249,26 @@ module.exports = {
     currentConfig.trackerEnabled = Boolean(enabled);
     persistConfig();
     return currentConfig.trackerEnabled;
+  },
+  getMaintenanceState() {
+    const enabled = Boolean(currentConfig.isBotMaintenance);
+    const message = typeof currentConfig.maintenanceMessage === 'string'
+      ? currentConfig.maintenanceMessage
+      : '';
+    return {
+      isBotMaintenance: enabled,
+      maintenanceMessage: enabled
+        ? (message || 'Hệ thống đang bảo trì, vui lòng quay lại sau.')
+        : ''
+    };
+  },
+  async setMaintenanceState(enabled, message = '') {
+    currentConfig.isBotMaintenance = Boolean(enabled);
+    currentConfig.maintenanceMessage = currentConfig.isBotMaintenance
+      ? String(message || '').trim() || 'Hệ thống đang bảo trì, vui lòng quay lại sau.'
+      : '';
+    await persistConfig();
+    return this.getMaintenanceState();
   },
   getRestrictionMode() {
     return currentConfig.restrictionMode || 'whitelist';

@@ -169,8 +169,11 @@ const MC_SERVER_HOSTS = (process.env.MC_SERVER_HOSTS || 'kingmc.vn')
   .filter(h => h.length > 0);
 
 // Global Variables
-global.isBotMaintenance = false;
-global.maintenanceMessage = '';
+const initialMaintenanceState = configHelper
+  ? configHelper.getMaintenanceState()
+  : { isBotMaintenance: false, maintenanceMessage: '' };
+global.isBotMaintenance = initialMaintenanceState.isBotMaintenance;
+global.maintenanceMessage = initialMaintenanceState.maintenanceMessage;
 global.isAiChatEnabled = false; // Mặc định TẮT tính năng AI Chat
 global.aiDisableReason = 'Tính năng trò chuyện AI hiện đang tạm tắt bởi Admin.';
 global.globalDiscordClient = null;
@@ -1003,6 +1006,9 @@ if (shouldSkipMongoOnWispbyte) {
       }
       if (configHelper) {
         await configHelper.syncFromMongo();
+        const syncedMaintenance = configHelper.getMaintenanceState();
+        global.isBotMaintenance = syncedMaintenance.isBotMaintenance;
+        global.maintenanceMessage = syncedMaintenance.maintenanceMessage;
         syncTrackerSchedulerState(queueDispatcher);
       }
       syncMasterKeepalive().catch(() => {});
@@ -3232,13 +3238,20 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       } else if (command === 'toggle') {
          const sub = args.shift()?.toLowerCase();
          if (sub === 'off') {
+            const msg = args.join(' ') || 'Hệ thống đang bảo trì, vui lòng quay lại sau.';
             global.isBotMaintenance = true;
-            global.maintenanceMessage = args.join(' ') || 'Hệ thống đang bảo trì, vui lòng quay lại sau.';
-            await message.channel.send(`✅ Đã TẮT nhận lệnh. Lời nhắn: ${global.maintenanceMessage}`);
+            global.maintenanceMessage = msg;
+            if (configHelper) {
+              await configHelper.setMaintenanceState(true, msg);
+            }
+            await message.channel.send(`✅ Đã TẮT nhận lệnh (đã lưu MongoDB). Lời nhắn: ${global.maintenanceMessage}`);
          } else if (sub === 'on') {
             global.isBotMaintenance = false;
             global.maintenanceMessage = '';
-            await message.channel.send('✅ Đã BẬT nhận lệnh trở lại.');
+            if (configHelper) {
+              await configHelper.setMaintenanceState(false, '');
+            }
+            await message.channel.send('✅ Đã BẬT nhận lệnh trở lại (đã lưu MongoDB).');
          } else {
             await message.channel.send('Cú pháp: `!toggle on` hoặc `!toggle off [lời nhắn]`');
          }

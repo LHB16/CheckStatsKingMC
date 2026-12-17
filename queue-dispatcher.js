@@ -20,8 +20,10 @@ class QueueDispatcher {
     this.localBot = null;
 
     // Quản lý trạng thái bận nội bộ để tránh xung đột
-    this.busyWorkers = new Set(); // Chứa 'local' hoặc baseUrl của remote worker
-    this.lastWorkerIndex = 0;      // Con trỏ Round-Robin
+    this.busyWorkers = new Set(); // Chứa 'local', baseUrl của remote worker hoặc satellite://<id>
+    this.lastWorkerIndex = 0;      // Con trỏ Round-Robin (giữ tương thích)
+    this.dispatchCounter = 0;      // Bộ đếm thứ tự phân phối tăng đơn điệu
+    this.workerLastDispatchSeq = new Map(); // workerKey -> số thứ tự lần nhận lệnh gần nhất
     this.retryTimer = null;       // Timer kiểm tra lại hàng đợi định kỳ
     this.isProcessingQueue = false;
 
@@ -794,7 +796,7 @@ class QueueDispatcher {
         if (!task) break;
 
         clearTimeout(task.timer);
-        const workerKey = availableWorker.type === 'local' ? 'local' : availableWorker.url;
+        const workerKey = this.getWorkerKey(availableWorker);
         this.busyWorkers.add(workerKey);
 
         console.log(`[QueueDispatcher] 🚀 Phân phối tác vụ #${task.id} (${task.action} ${task.player}) tới Worker [${availableWorker.name}]...`);
@@ -822,8 +824,9 @@ class QueueDispatcher {
 
   // Thực thi tác vụ trực tiếp trên 1 worker cụ thể (Local hoặc Remote)
   async executeTaskOnWorker(worker, action, player, timeoutMs = 15000) {
-    const workerKey = worker.type === 'local' ? 'local' : worker.url;
+    const workerKey = this.getWorkerKey(worker);
     this.busyWorkers.add(workerKey);
+    this.markWorkerDispatched(worker);
 
     try {
       if (worker.type === 'local') {
@@ -933,13 +936,48 @@ class QueueDispatcher {
     return available;
   }
 
-  // Tìm 1 Worker rảnh sử dụng cơ chế Round-Robin để trải đều tải
+  // Chuẩn hóa khóa định danh duy nhất cho mỗi Worker (Local / Remote / Satellite)
+  getWorkerKey(worker) {
+    if (!worker) return '';
+    if (worker.type === 'local' || worker.url === 'local') return 'local';
+    if (worker.type === 'satellite' || worker.workerId) {
+      return worker.url || `satellite://${worker.workerId}`;
+    }
+    return worker.url || String(worker.id || worker._id || worker.name || '');
+  }
+
+  // Ghi nhận thứ tự nhận lệnh gần nhất của Worker để chia tải luân phiên công bằng
+  markWorkerDispatched(worker) {
+    const key = this.getWorkerKey(worker);
+    if (!key) return;
+    this.dispatchCounter += 1;
+    this.workerLastDispatchSeq.set(key, this.dispatchCounter);
+  }
+
+  // Sắp xếp danh sách Worker rảnh theo thứ tự ưu tiên: chưa chạy hoặc lâu chưa nhận lệnh nhất lên trước
+  sortWorkersByFairness(workers) {
+    if (!Array.isArray(workers) || workers.length <= 1) return workers || [];
+    return workers
+      .map((worker, idx) => ({
+        worker,
+        idx,
+        lastSeq: this.workerLastDispatchSeq.get(this.getWorkerKey(worker)) || 0
+      }))
+      .sort((a, b) => {
+        if (a.lastSeq !== b.lastSeq) return a.lastSeq - b.lastSeq;
+        return a.idx - b.idx;
+      })
+      .map(item => item.worker);
+  }
+
+  // Tìm 1 Worker rảnh sử dụng cơ chế luân phiên công bằng (Least-Recently-Dispatched Round-Robin)
   async findAvailableWorker() {
     const available = await this.getAvailableWorkers();
     if (available.length === 0) return null;
 
-    // Chọn worker tiếp theo theo vòng tròn (Round-Robin)
-    const selected = available[this.lastWorkerIndex % available.length];
+    const ordered = this.sortWorkersByFairness(available);
+    const selected = ordered[0];
+    this.markWorkerDispatched(selected);
     this.lastWorkerIndex = (this.lastWorkerIndex + 1) % available.length;
     return selected;
   }
@@ -1066,6 +1104,9 @@ class QueueDispatcher {
         }
       }
     }
+
+    // Xoay vòng thứ tự Worker theo lịch sử nhận lệnh để batch nhỏ cũng chia đều luân phiên
+    activeWorkers = this.sortWorkersByFairness(activeWorkers);
 
     console.log(`[QueueDispatcher] ⚖️ Phân phối trải đều ${uniquePlayers.length} người chơi cho ${activeWorkers.length} Worker: [${activeWorkers.map(w => w.name).join(', ')}]`);
 
