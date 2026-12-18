@@ -1113,6 +1113,21 @@ async function handleDashboardRequest(req, res, context) {
       }
     }
 
+    if (pathname === '/api/analytics/logs' && method === 'GET') {
+      try {
+        const range = parsedUrl.searchParams.get('range') || 'all';
+        const page = parseInt(parsedUrl.searchParams.get('page') || '1', 10) || 1;
+        const limit = parseInt(parsedUrl.searchParams.get('limit') || '30', 10) || 30;
+        const search = parsedUrl.searchParams.get('search') || '';
+        const source = parsedUrl.searchParams.get('source') || 'all';
+        const status = parsedUrl.searchParams.get('status') || 'all';
+        const data = await analyticsHelper.getCommandLogs({ range, page, limit, search, source, status });
+        return sendJson(res, 200, { success: true, data });
+      } catch (err) {
+        return sendJson(res, 500, { success: false, error: err.message });
+      }
+    }
+
     const analyticsUserMatch = pathname.match(/^\/api\/analytics\/users\/([^/]+)$/);
     if (analyticsUserMatch && method === 'GET') {
       try {

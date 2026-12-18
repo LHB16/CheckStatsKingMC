@@ -136,6 +136,8 @@ module.exports = {
 
     } catch (error) {
       console.error(`[Discord-Bot] Lỗi khi xử lý lệnh order cho ${itemQuery}:`, error.message);
+      interaction._commandFailed = true;
+      interaction._commandError = error?.message || 'Timeout / Lỗi hệ thống';
       recordError('order', itemQuery, error);
 
       const barrierEmoji = getCustomEmoji('barrier');

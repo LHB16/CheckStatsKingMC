@@ -106,6 +106,7 @@ let ProxyModel = null;
 let CommandStatModel = null;
 let UserCommandStatModel = null;
 let DailyCommandStatModel = null;
+let CommandLogModel = null;
 
 // Khởi tạo Wispbyte Account Schema (Lưu trữ nhiều tài khoản Wispbyte để tự động gia hạn 14 ngày / 24h)
 function setupWispbyteAccountModel() {
@@ -402,6 +403,46 @@ function getDailyCommandStatModel() {
   return setupDailyCommandStatModel();
 }
 
+// Khởi tạo CommandLog Schema (Lưu chi tiết từng lượt gọi lệnh để hiển thị Log lệnh trên Web)
+function setupCommandLogModel() {
+  if (CommandLogModel) return CommandLogModel;
+
+  const CommandLogSchema = new mongoose.Schema({
+    userId: { type: String, required: true, index: true },
+    username: { type: String, default: '', index: true },
+    displayName: { type: String, default: '' },
+    avatarUrl: { type: String, default: '' },
+    command: { type: String, required: true, index: true },
+    rawCommand: { type: String, default: '' },
+    source: {
+      type: String,
+      enum: ['slash', 'prefix', 'dm'],
+      default: 'slash',
+      index: true
+    },
+    guildId: { type: String, default: '' },
+    guildName: { type: String, default: '' },
+    success: { type: Boolean, default: true, index: true },
+    errorMessage: { type: String, default: '' },
+    dateKey: { type: String, required: true, index: true },
+    timestamp: { type: Date, default: Date.now }
+  }, {
+    timestamps: false
+  });
+
+  CommandLogSchema.index({ timestamp: -1 });
+  CommandLogSchema.index({ timestamp: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 });
+  CommandLogSchema.index({ userId: 1, timestamp: -1 });
+  CommandLogSchema.index({ command: 1, timestamp: -1 });
+
+  CommandLogModel = mongoose.models.CommandLog || mongoose.model('CommandLog', CommandLogSchema);
+  return CommandLogModel;
+}
+
+function getCommandLogModel() {
+  return setupCommandLogModel();
+}
+
 function getLeaderboardModel() {
   return setupLeaderboardModel();
 }
@@ -445,6 +486,7 @@ async function connectMongo() {
     setupCommandStatModel();
     setupUserCommandStatModel();
     setupDailyCommandStatModel();
+    setupCommandLogModel();
     return true;
   }
 
@@ -476,6 +518,7 @@ async function connectMongo() {
         setupCommandStatModel();
         setupUserCommandStatModel();
         setupDailyCommandStatModel();
+        setupCommandLogModel();
         console.log('✅ [MongoHelper] Kết nối MongoDB Atlas THÀNH CÔNG!');
       }
       return isConnected;
@@ -950,6 +993,7 @@ module.exports = {
   getCommandStatModel,
   getUserCommandStatModel,
   getDailyCommandStatModel,
+  getCommandLogModel,
   getRenderAccountModel,
   getWispbyteAccountModel,
   getBotHostingAccountModel,
@@ -963,6 +1007,7 @@ module.exports = {
   setupCommandStatModel,
   setupUserCommandStatModel,
   setupDailyCommandStatModel,
+  setupCommandLogModel,
   setupRenderAccountModel,
   setupWispbyteAccountModel,
   setupBotHostingAccountModel,

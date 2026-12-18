@@ -182,5 +182,9 @@ export const api = {
       `/api/analytics/users?range=${encodeURIComponent(range)}&page=${encodeURIComponent(page)}&limit=${encodeURIComponent(limit)}&search=${encodeURIComponent(search)}`
     ),
   getAnalyticsUserDetail: (query, range = 'all') =>
-    apiFetch(`/api/analytics/users/${encodeURIComponent(query)}?range=${encodeURIComponent(range)}`)
+    apiFetch(`/api/analytics/users/${encodeURIComponent(query)}?range=${encodeURIComponent(range)}`),
+  getAnalyticsLogs: ({ range = 'all', page = 1, limit = 30, search = '', source = 'all', status = 'all' } = {}) =>
+    apiFetch(
+      `/api/analytics/logs?range=${encodeURIComponent(range)}&page=${encodeURIComponent(page)}&limit=${encodeURIComponent(limit)}&search=${encodeURIComponent(search)}&source=${encodeURIComponent(source)}&status=${encodeURIComponent(status)}`
+    )
 };

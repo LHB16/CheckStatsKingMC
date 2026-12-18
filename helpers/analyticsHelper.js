@@ -8,7 +8,8 @@ const {
   connectMongo,
   getCommandStatModel,
   getUserCommandStatModel,
-  getDailyCommandStatModel
+  getDailyCommandStatModel,
+  getCommandLogModel
 } = require('./mongoHelper');
 
 const TIMEZONE = 'Asia/Ho_Chi_Minh';
@@ -137,7 +138,7 @@ function extractFavoriteCommand(commandCounts = {}) {
  * @param {object|null} [payload.guild] Discord Guild object (nếu có)
  * @param {boolean} [payload.success=true] Trạng thái thực thi
  */
-function trackCommandUsage({ user, command, source = 'slash', guild = null, success = true } = {}) {
+function trackCommandUsage({ user, command, rawCommand = '', source = 'slash', guild = null, success = true, errorMessage = '' } = {}) {
   try {
     if (!user || user.bot) return;
     const userInfo = extractUserInfo(user);
@@ -146,14 +147,18 @@ function trackCommandUsage({ user, command, source = 'slash', guild = null, succ
     const cmd = normalizeCommandName(command);
     const src = normalizeSource(source);
     const now = new Date();
+    const fallbackRaw = src === 'slash' ? `/${cmd}` : src === 'prefix' ? `?${cmd}` : cmd;
+    const normalizedRaw = String(rawCommand || '').trim().slice(0, 500) || fallbackRaw;
 
     pendingEvents.push({
       ...userInfo,
       command: cmd,
+      rawCommand: normalizedRaw,
       source: src,
       guildId: guild?.id ? String(guild.id) : '',
       guildName: guild?.name ? String(guild.name) : '',
       success: success !== false,
+      errorMessage: success === false ? String(errorMessage || '').trim().slice(0, 300) : '',
       dateKey: toDateKey(now),
       timestamp: now
     });
@@ -289,6 +294,7 @@ async function flushPending() {
       const CommandStat = getCommandStatModel();
       const UserCommandStat = getUserCommandStatModel();
       const DailyCommandStat = getDailyCommandStatModel();
+      const CommandLog = getCommandLogModel();
 
       const cmdOps = Array.from(cmdAgg.values()).map(c => ({
         updateOne: {
@@ -371,10 +377,27 @@ async function flushPending() {
         }
       }));
 
+      const logDocs = batch.map(ev => ({
+        userId: ev.userId,
+        username: ev.username,
+        displayName: ev.displayName,
+        avatarUrl: ev.avatarUrl,
+        command: ev.command,
+        rawCommand: ev.rawCommand,
+        source: ev.source,
+        guildId: ev.guildId,
+        guildName: ev.guildName,
+        success: ev.success,
+        errorMessage: ev.errorMessage,
+        dateKey: ev.dateKey,
+        timestamp: ev.timestamp
+      }));
+
       await Promise.all([
         cmdOps.length > 0 ? CommandStat.bulkWrite(cmdOps, { ordered: false }) : Promise.resolve(),
         userOps.length > 0 ? UserCommandStat.bulkWrite(userOps, { ordered: false }) : Promise.resolve(),
-        dailyOps.length > 0 ? DailyCommandStat.bulkWrite(dailyOps, { ordered: false }) : Promise.resolve()
+        dailyOps.length > 0 ? DailyCommandStat.bulkWrite(dailyOps, { ordered: false }) : Promise.resolve(),
+        logDocs.length > 0 ? CommandLog.insertMany(logDocs, { ordered: false }) : Promise.resolve()
       ]);
 
       return { flushed: batch.length };
@@ -1059,6 +1082,105 @@ async function buildDiscordReport(args = []) {
   return text.trim();
 }
 
+/**
+ * Truy vấn danh sách log lệnh chi tiết (có lọc và phân trang)
+ */
+async function getCommandLogs({
+  range = 'all',
+  page = 1,
+  limit = 30,
+  search = '',
+  source = 'all',
+  status = 'all'
+} = {}) {
+  const normalizedRange = normalizeRange(range);
+  const currentPage = Math.max(1, parseInt(page, 10) || 1);
+  const pageSize = Math.max(1, Math.min(100, parseInt(limit, 10) || 30));
+
+  if (!isMongoAvailable()) {
+    const connected = await connectMongo();
+    if (!connected) {
+      return {
+        range: normalizedRange,
+        page: currentPage,
+        limit: pageSize,
+        total: 0,
+        totalPages: 1,
+        items: []
+      };
+    }
+  }
+
+  const CommandLog = getCommandLogModel();
+  const filter = {};
+
+  const startDateKey = getStartDateKey(normalizedRange);
+  if (startDateKey) {
+    filter.dateKey = { $gte: startDateKey };
+  }
+
+  const src = String(source || 'all').trim().toLowerCase();
+  if (src === 'slash' || src === 'prefix' || src === 'dm') {
+    filter.source = src;
+  }
+
+  const st = String(status || 'all').trim().toLowerCase();
+  if (st === 'success') {
+    filter.success = true;
+  } else if (st === 'fail' || st === 'failed' || st === 'error') {
+    filter.success = false;
+  }
+
+  const q = String(search || '').trim();
+  if (q) {
+    const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(escaped, 'i');
+    filter.$or = [
+      { userId: regex },
+      { username: regex },
+      { displayName: regex },
+      { command: regex },
+      { rawCommand: regex },
+      { guildName: regex }
+    ];
+  }
+
+  const total = await CommandLog.countDocuments(filter);
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(currentPage, totalPages);
+
+  const docs = await CommandLog.find(filter)
+    .sort({ timestamp: -1 })
+    .skip((safePage - 1) * pageSize)
+    .limit(pageSize)
+    .lean();
+
+  const items = docs.map(doc => ({
+    id: String(doc._id),
+    userId: doc.userId,
+    username: doc.username,
+    displayName: doc.displayName || doc.username,
+    avatarUrl: doc.avatarUrl || '',
+    command: doc.command,
+    rawCommand: doc.rawCommand || (doc.source === 'slash' ? `/${doc.command}` : doc.source === 'prefix' ? `?${doc.command}` : doc.command),
+    source: doc.source,
+    guildId: doc.guildId || '',
+    guildName: doc.guildName || '',
+    success: doc.success !== false,
+    errorMessage: doc.errorMessage || '',
+    timestamp: doc.timestamp
+  }));
+
+  return {
+    range: normalizedRange,
+    page: safePage,
+    limit: pageSize,
+    total,
+    totalPages,
+    items
+  };
+}
+
 module.exports = {
   trackCommandUsage,
   flushPending,
@@ -1067,5 +1189,6 @@ module.exports = {
   getTopCommands,
   getTopUsers,
   getUserStats,
+  getCommandLogs,
   buildDiscordReport
 };

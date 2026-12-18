@@ -65,6 +65,8 @@ module.exports = {
 
     } catch (error) {
       console.error(`[Discord-Bot] Lỗi khi xử lý lệnh online cho ${targetPlayer}:`, error.message);
+      interaction._commandFailed = true;
+      interaction._commandError = error?.message || 'Timeout / Lỗi hệ thống';
       recordError('online', targetPlayer, error);
 
       const barrierEmoji = getCustomEmoji('barrier');

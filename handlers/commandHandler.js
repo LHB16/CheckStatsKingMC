@@ -113,10 +113,16 @@ class CommandHandler {
     }
 
     let execSuccess = true;
+    let execError = '';
     try {
       await command.execute(interaction, this.queueDispatcher);
+      if (interaction._commandFailed) {
+        execSuccess = false;
+        execError = interaction._commandError || 'Timeout / Lỗi hệ thống';
+      }
     } catch (error) {
       execSuccess = false;
+      execError = error?.message || 'Lỗi thực thi lệnh';
       console.error(`[CommandHandler] Lỗi khi thực thi lệnh /${interaction.commandName}:`, error);
       const replyPayload = {
         content: `❌ Đã xảy ra lỗi hệ thống khi thực hiện lệnh: \`${error.message}\``,
@@ -129,12 +135,17 @@ class CommandHandler {
         await interaction.reply(replyPayload);
       }
     } finally {
+      const rawCommand = typeof interaction.toString === 'function'
+        ? interaction.toString()
+        : `/${interaction.commandName}`;
       analyticsHelper.trackCommandUsage({
         user: interaction.user,
         command: interaction.commandName,
+        rawCommand,
         source: 'slash',
         guild: interaction.guild || null,
-        success: execSuccess
+        success: execSuccess,
+        errorMessage: execError
       });
       this.finishUserTask(userId);
     }

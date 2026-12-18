@@ -114,6 +114,8 @@ module.exports = {
       await interaction.editReply({ embeds: [embed], components });
     } catch (error) {
       console.error(`[Discord-Bot] Lỗi khi xử lý lệnh bal cho ${targetPlayer}:`, error.message);
+      interaction._commandFailed = true;
+      interaction._commandError = error?.message || 'Timeout / Lỗi hệ thống';
       recordError('bal', targetPlayer, error);
 
       const barrierEmoji = getCustomEmoji('barrier');

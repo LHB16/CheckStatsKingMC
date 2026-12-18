@@ -2308,18 +2308,26 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       };
 
       let execSuccess = true;
+      let execError = '';
       try {
         await command.execute(interaction, queueDispatcher);
+        if (interaction._commandFailed) {
+          execSuccess = false;
+          execError = interaction._commandError || 'Timeout / Lỗi hệ thống';
+        }
       } catch (error) {
         execSuccess = false;
+        execError = error?.message || 'Lỗi thực thi lệnh';
         console.error(`[Discord] Lỗi lệnh text ${commandName}:`, error);
       } finally {
         analyticsHelper.trackCommandUsage({
           user: message.author,
           command: commandName,
+          rawCommand: message.content || '',
           source: isDirectMessage ? 'dm' : 'prefix',
           guild: message.guild || null,
-          success: execSuccess
+          success: execSuccess,
+          errorMessage: execError
         });
         commandHandler.finishUserTask(userId);
       }
@@ -3316,6 +3324,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
     analyticsHelper.trackCommandUsage({
       user: message.author,
       command: intent.commandName || 'ai',
+      rawCommand: message.content || '',
       source: isDirectMessage ? 'dm' : 'prefix',
       guild: message.guild || null,
       success: true
@@ -3331,6 +3340,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
     analyticsHelper.trackCommandUsage({
       user: message.author,
       command: 'math',
+      rawCommand: message.content || '',
       source: isDirectMessage ? 'dm' : 'prefix',
       guild: message.guild || null,
       success: true
