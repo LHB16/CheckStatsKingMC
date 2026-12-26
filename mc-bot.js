@@ -606,7 +606,7 @@ function formatBanOrKickReason(rawText, { singleLine = false } = {}) {
   let formatted = cleanMinecraftText(rawText).replace(/\r\n?/g, '\n');
 
   formatted = formatted.replace(
-    /([^\n])\s*(?:\|\s*)?(?=(?:Banned on|Banned by|Reason|Expires in|Time left|Duration|Appeal|Unban|Lý do|Ly do|Thời hạn|Thoi han|Người cấm|Nguoi cam|Bị cấm bởi|Bi cam boi)\s*:)/gi,
+    /([^\n])\s*(?:\|\s*)?(?=(?:Banned on|Banned by|Reason|Expires in|Time left|Duration|Appeal|Unban|Ngày bị cấm|Ngay bi cam|Lý do|Ly do|Lí do|Li do|Thời hạn|Thoi han|Người cấm|Nguoi cam|Bị cấm bởi|Bi cam boi|Kháng cáo tại|Khang cao tai|Kháng cáo|Khang cao)\s*:)/gi,
     '$1\n'
   );
 
@@ -629,6 +629,30 @@ function isKingMcSystemNotice(text) {
   );
 }
 
+const BAN_OR_SYSTEM_LABEL_PREFIX_RE = /^(?:banned on|banned by|reason|expires in|time left|duration|appeal|unban|ngày bị cấm|ngay bi cam|lý do|ly do|lí do|li do|thời hạn|thoi han|người cấm|nguoi cam|bị cấm bởi|bi cam boi|kháng cáo tại|khang cao tai|kháng cáo|khang cao|thông báo|thong bao|hệ thống|he thong|cảnh báo|canh bao|warning|notice|system|server|login_\d+)\s*:/i;
+const PLAYER_CHAT_COLON_RE = /^(?:\[[^\]]+\]\s*)*[a-zA-Z0-9_]{3,16}\s*:\s+/;
+
+function isLobbySessionRestoreNotice(text) {
+  if (!text || typeof text !== 'string') return false;
+  const lower = cleanMinecraftText(text).toLowerCase();
+  return (
+    lower.includes('phiên đăng nhập đã được kết nối') ||
+    lower.includes('phien dang nhap da duoc ket noi')
+  );
+}
+
+function isLikelyPlayerChatMessage(text, { isReady = false } = {}) {
+  if (!text || typeof text !== 'string') return false;
+  const cleaned = cleanMinecraftText(text);
+  if (!cleaned) return false;
+  if (cleaned.includes('<') && cleaned.includes('>')) return true;
+  if (isReady && /\s*[»›]\s*/.test(cleaned)) return true;
+  if (PLAYER_CHAT_COLON_RE.test(cleaned) && !BAN_OR_SYSTEM_LABEL_PREFIX_RE.test(cleaned)) {
+    return true;
+  }
+  return false;
+}
+
 function checkBanNotice(text, { fromKick = false } = {}) {
   if (!text || typeof text !== 'string') return false;
   if (isKingMcSystemNotice(text)) return false;
@@ -644,17 +668,30 @@ function checkBanNotice(text, { fromKick = false } = {}) {
     lower.includes('temporarily banned') ||
     lower.includes('banned on:') ||
     lower.includes('banned by:') ||
-    lower.includes('bị cấm') ||
-    lower.includes('bi cam') ||
-    lower.includes('bị ban') ||
-    lower.includes('bi ban') ||
+    lower.includes('bạn đã bị cấm') ||
+    lower.includes('ban da bi cam') ||
+    lower.includes('bạn bị cấm vào server') ||
+    lower.includes('ban bi cam vao server') ||
+    lower.includes('bị cấm vào server') ||
+    lower.includes('bi cam vao server') ||
+    lower.includes('ngày bị cấm:') ||
+    lower.includes('ngay bi cam:') ||
+    lower.includes('kháng cáo tại:') ||
+    lower.includes('khang cao tai:') ||
+    lower.includes('bạn đã bị ban') ||
+    lower.includes('ban da bi ban') ||
     lower.includes('phạt cấm') ||
     lower.includes('phat cam') ||
     lower.includes('blacklisted') ||
     (lower.includes('permanently') && /\bban(?:ned)?\b/i.test(lower));
 
   if (hasStrongBanSignature) return true;
-  if (fromKick && /\bban(?:ned)?\b/i.test(lower)) return true;
+  if (
+    fromKick &&
+    (/\bban(?:ned)?\b/i.test(lower) || lower.includes('bị cấm') || lower.includes('bi cam'))
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -1535,6 +1572,7 @@ class PersistentBot extends EventEmitter {
       const lowerMsg = cleanMsg.toLowerCase();
       if (!cleanMsg) return;
 
+      const isInLobbyMenuZone = !this.isReady && this.getLobbyZone() === 'menu';
       const inClusterWindow = this.isInClusterSelectWindow(15000);
 
       // Luôn hiển thị các thông báo sảnh / đăng nhập / kick / ban quan trọng ngay cả khi đã bật HIDE_CHAT_LOG (/tatchat)
@@ -1560,14 +1598,17 @@ class PersistentBot extends EventEmitter {
       
       // Bỏ qua các thông báo hệ thống / nội quy mặc định của KingMC
       const isSystemNotice = isKingMcSystemNotice(cleanMsg);
-      const isLikelyPlayerChat =
-        (cleanMsg.includes('<') && cleanMsg.includes('>')) ||
-        (this.isReady && /\s*[»›]\s*/.test(cleanMsg));
+      const isLikelyPlayerChat = isLikelyPlayerChatMessage(cleanMsg, { isReady: this.isReady });
 
-      // Nếu đang gom các dòng chi tiết kế tiếp của một thông báo Ban nhiều dòng (VD: Banned on / Banned by / Reason / Expires in)
-      if (this.pendingChatBan && !isLikelyPlayerChat && !isSystemNotice) {
-        this.queueChatBanLine(cleanMsg, { inClusterWindow });
-        return;
+      // Nếu đang gom các dòng chi tiết kế tiếp của một thông báo Ban nhiều dòng tại sảnh chọn cụm
+      if (this.pendingChatBan) {
+        if (isLobbySessionRestoreNotice(cleanMsg)) {
+          return;
+        }
+        if (isInLobbyMenuZone && !isLikelyPlayerChat && !isSystemNotice) {
+          this.queueChatBanLine(cleanMsg, { inClusterWindow });
+          return;
+        }
       }
       
       // 0. Kiểm tra xem có phải thông báo máy chủ bảo trì không
@@ -1591,8 +1632,8 @@ class PersistentBot extends EventEmitter {
         return;
       }
 
-      // 2. Kiểm tra xem có tin nhắn báo bị ban hay không (bao gồm cả chat nhiều dòng khi chọn cụm slot 24)
-      if (!isSystemNotice && !isLikelyPlayerChat && checkBanNotice(cleanMsg, { fromKick: false })) {
+      // 2. Chỉ nhận tín hiệu bị ban qua chat khi bot đang ở Tọa độ 2 (Sảnh chọn cụm /menu)
+      if (isInLobbyMenuZone && !isSystemNotice && !isLikelyPlayerChat && checkBanNotice(cleanMsg, { fromKick: false })) {
         if (this.pendingClusterReject) {
           const priorLines = this.pendingClusterReject.lines || [];
           const priorSlot = this.pendingClusterReject.slot;
@@ -1968,10 +2009,11 @@ class PersistentBot extends EventEmitter {
     if (!cleanedLine) return;
 
     if (!this.pendingChatBan) {
+      if (this.isReady || this.getLobbyZone() !== 'menu') return;
       const slot = forcedSlot !== null ? forcedSlot : (inClusterWindow ? this.lastClusterSelectSlot : null);
       this.pendingChatBan = {
         lines: [cleanedLine],
-        source: slot !== null || inClusterWindow ? 'cluster_slot_chat' : 'server_chat',
+        source: slot !== null || inClusterWindow ? 'cluster_slot_chat' : 'lobby_menu_chat',
         slot,
         startedAt: Date.now(),
         timer: null
@@ -2457,6 +2499,7 @@ class PersistentBot extends EventEmitter {
       }
       
       this.isReady = true;
+      this.clearPendingNoticeBuffers();
       this.lastClusterSelectAt = 0;
       this.lastClusterSelectSlot = null;
       this.consecutiveProxyErrors = 0;
@@ -3633,6 +3676,8 @@ PersistentBot._helpers = {
   parseLeaderboardWindowPlayers,
   parseMinecraftReasonText,
   formatBanOrKickReason,
+  isLikelyPlayerChatMessage,
+  isLobbySessionRestoreNotice,
   checkBanNotice,
   checkClusterRejectNotice
 };

@@ -583,6 +583,7 @@ if (BOT_ROLE === 'worker' || BOT_ROLE === 'standalone') {
     const contextMap = {
       cluster_slot_kick: `Bị kick lúc chọn cụm slot ${slot ?? 24}`,
       cluster_slot_chat: `Chat lúc chọn cụm slot ${slot ?? 24}`,
+      lobby_menu_chat: 'Chat tại sảnh chọn cụm',
       server_kick: 'Bị kick từ server',
       server_chat: 'Phát hiện qua chat server'
     };
