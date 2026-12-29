@@ -107,6 +107,7 @@ let CommandStatModel = null;
 let UserCommandStatModel = null;
 let DailyCommandStatModel = null;
 let CommandLogModel = null;
+let BannedUserModel = null;
 
 // Khởi tạo Wispbyte Account Schema (Lưu trữ nhiều tài khoản Wispbyte để tự động gia hạn 14 ngày / 24h)
 function setupWispbyteAccountModel() {
@@ -441,6 +442,29 @@ function setupCommandLogModel() {
 
 function getCommandLogModel() {
   return setupCommandLogModel();
+}
+
+// Khởi tạo BannedUser Schema (Danh sách người dùng Discord bị cấm sử dụng bot vĩnh viễn)
+function setupBannedUserModel() {
+  if (BannedUserModel) return BannedUserModel;
+
+  const BannedUserSchema = new mongoose.Schema({
+    userId: { type: String, required: true, unique: true, index: true },
+    username: { type: String, default: '' },
+    displayName: { type: String, default: '' },
+    reason: { type: String, default: '' },
+    bannedBy: { type: String, default: '' },
+    bannedAt: { type: Date, default: Date.now }
+  }, {
+    timestamps: true
+  });
+
+  BannedUserModel = mongoose.models.BannedUser || mongoose.model('BannedUser', BannedUserSchema);
+  return BannedUserModel;
+}
+
+function getBannedUserModel() {
+  return setupBannedUserModel();
 }
 
 function getLeaderboardModel() {
@@ -981,6 +1005,67 @@ async function deleteProxyById(idOrKey) {
   }
 }
 
+/**
+ * Lấy toàn bộ danh sách người dùng bị cấm sử dụng bot từ MongoDB
+ */
+async function getAllBannedUsers() {
+  try {
+    if (!isMongoAvailable()) return null;
+    const Model = setupBannedUserModel();
+    return await Model.find().sort({ bannedAt: -1 }).lean();
+  } catch (err) {
+    console.warn('[MongoHelper] Lỗi lấy danh sách BannedUser:', err.message);
+    return null;
+  }
+}
+
+/**
+ * Thêm hoặc cập nhật bản ghi người dùng bị ban vào MongoDB
+ */
+async function upsertBannedUser(banData) {
+  try {
+    if (!isMongoAvailable()) return null;
+    const Model = setupBannedUserModel();
+    const userId = String(banData?.userId || '').trim();
+    if (!userId) throw new Error('Thiếu userId khi lưu BannedUser');
+
+    const updatePayload = {
+      userId,
+      username: banData.username !== undefined ? String(banData.username).trim() : '',
+      displayName: banData.displayName !== undefined ? String(banData.displayName).trim() : '',
+      reason: banData.reason !== undefined ? String(banData.reason).trim() : '',
+      bannedBy: banData.bannedBy !== undefined ? String(banData.bannedBy).trim() : '',
+      bannedAt: banData.bannedAt ? new Date(banData.bannedAt) : new Date()
+    };
+
+    return await Model.findOneAndUpdate(
+      { userId },
+      { $set: updatePayload },
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+    ).lean();
+  } catch (err) {
+    console.error('[MongoHelper] Lỗi lưu BannedUser:', err.message);
+    throw err;
+  }
+}
+
+/**
+ * Xóa người dùng khỏi danh sách ban trên MongoDB
+ */
+async function deleteBannedUser(userId) {
+  try {
+    if (!isMongoAvailable()) return false;
+    const Model = setupBannedUserModel();
+    const cleanId = String(userId || '').trim();
+    if (!cleanId) return false;
+    const res = await Model.findOneAndDelete({ userId: cleanId });
+    return !!res;
+  } catch (err) {
+    console.error('[MongoHelper] Lỗi xóa BannedUser:', err.message);
+    return false;
+  }
+}
+
 module.exports = {
   connectMongo,
   isMongoAvailable,
@@ -994,6 +1079,7 @@ module.exports = {
   getUserCommandStatModel,
   getDailyCommandStatModel,
   getCommandLogModel,
+  getBannedUserModel,
   getRenderAccountModel,
   getWispbyteAccountModel,
   getBotHostingAccountModel,
@@ -1008,6 +1094,7 @@ module.exports = {
   setupUserCommandStatModel,
   setupDailyCommandStatModel,
   setupCommandLogModel,
+  setupBannedUserModel,
   setupRenderAccountModel,
   setupWispbyteAccountModel,
   setupBotHostingAccountModel,
@@ -1023,6 +1110,9 @@ module.exports = {
   upsertProxy,
   updateProxyById,
   deleteProxyById,
+  getAllBannedUsers,
+  upsertBannedUser,
+  deleteBannedUser,
   getAllRenderAccounts,
   saveRenderAccount,
   deleteRenderAccount,

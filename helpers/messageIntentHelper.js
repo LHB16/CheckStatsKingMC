@@ -48,7 +48,11 @@ const ADMIN_COMMANDS = [
   'thongke',
   'access',
   'channel',
-  'role'
+  'role',
+  'ban',
+  'unban',
+  'banlist',
+  'bans'
 ];
 
 /**

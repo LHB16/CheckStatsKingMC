@@ -9,6 +9,7 @@ import TrackerPage from './pages/TrackerPage';
 import GuildsPage from './pages/GuildsPage';
 import RenderRotationPage from './pages/RenderRotationPage';
 import AnalyticsPage from './pages/AnalyticsPage';
+import BannedUsersPage from './pages/BannedUsersPage';
 import { api, authStorage } from './api';
 
 export default function App() {
@@ -88,6 +89,11 @@ export default function App() {
           title: 'Thống Kê Sử Dụng Bot',
           subtitle: 'Lệnh dùng nhiều nhất, số người dùng và bảng xếp hạng hoạt động (MongoDB)'
         };
+      case 'bans':
+        return {
+          title: 'Quản Lý Người Dùng Bị Ban',
+          subtitle: 'Cấm vĩnh viễn người dùng Discord khỏi mọi tương tác với bot (im lặng hoàn toàn)'
+        };
       case 'guilds':
         return {
           title: 'Máy Chủ Discord',
@@ -112,7 +118,8 @@ export default function App() {
     queueLength: overviewData?.queue?.length,
     proxyMode: overviewData?.proxies?.mode || 'off',
     activeProxies: overviewData?.proxies?.active ?? 0,
-    analyticsUsers: overviewData?.analytics?.uniqueUsers
+    analyticsUsers: overviewData?.analytics?.uniqueUsers,
+    totalBans: overviewData?.bans?.total
   };
 
   return (
@@ -164,7 +171,11 @@ export default function App() {
           )}
 
           {activeTab === 'analytics' && (
-            <AnalyticsPage />
+            <AnalyticsPage onBansChange={fetchOverview} />
+          )}
+
+          {activeTab === 'bans' && (
+            <BannedUsersPage onBansChange={fetchOverview} />
           )}
 
           {activeTab === 'guilds' && (

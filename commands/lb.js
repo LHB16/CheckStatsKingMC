@@ -20,6 +20,7 @@ const {
   getRankOreEmoji 
 } = require('../helpers/leaderboardHelper');
 const { getCustomEmoji } = require('../helpers/utils');
+const banHelper = require('../helpers/banHelper');
 
 // Cấu hình 11 lựa chọn ngắn gọn không emoji cho Slash Command
 const categoryChoices = [
@@ -180,6 +181,11 @@ module.exports = {
     });
 
     collector.on('collect', async (selectInteraction) => {
+      // Chặn im lặng hoàn toàn người dùng bị ban khỏi dropdown bảng xếp hạng
+      if (banHelper.isUserBanned(selectInteraction.user?.id)) {
+        return;
+      }
+
       if (selectInteraction.user.id !== interaction.user.id) {
         return selectInteraction.reply({
           content: '⚠️ Chỉ người dùng lệnh này mới có thể thao tác menu!',

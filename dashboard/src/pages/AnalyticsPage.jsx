@@ -19,7 +19,9 @@ import {
   XCircle,
   AlertTriangle,
   Activity,
-  ScrollText
+  ScrollText,
+  Ban,
+  ShieldCheck
 } from 'lucide-react';
 import { api } from '../api';
 
@@ -61,7 +63,7 @@ function formatDateTimeVN(dateStr) {
   }
 }
 
-export default function AnalyticsPage() {
+export default function AnalyticsPage({ onBansChange }) {
   const [activeSection, setActiveSection] = useState('stats');
   const [range, setRange] = useState('all');
   const [overview, setOverview] = useState(null);
@@ -84,6 +86,89 @@ export default function AnalyticsPage() {
   const [logPage, setLogPage] = useState(1);
   const [logsLoading, setLogsLoading] = useState(false);
   const [logsError, setLogsError] = useState(null);
+
+  // State quản lý Ban/Unban nhanh ngay trong Analytics
+  const [bannedMap, setBannedMap] = useState(() => new Map());
+  const [adminId, setAdminId] = useState('');
+  const [banTarget, setBanTarget] = useState(null);
+  const [banReason, setBanReason] = useState('');
+  const [banSubmitting, setBanSubmitting] = useState(false);
+  const [banNotice, setBanNotice] = useState(null);
+
+  const showBanNotice = (type, text) => {
+    setBanNotice({ type, text });
+    setTimeout(() => {
+      setBanNotice((prev) => (prev?.text === text ? null : prev));
+    }, 4500);
+  };
+
+  const fetchBansMap = useCallback(async () => {
+    try {
+      const res = await api.getBans();
+      if (res.data) {
+        const nextMap = new Map();
+        for (const item of res.data.items || []) {
+          nextMap.set(item.userId, item);
+        }
+        setBannedMap(nextMap);
+        setAdminId(res.data.adminId || '');
+      }
+    } catch (e) {
+      console.warn('Lỗi tải trạng thái ban:', e.message);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchBansMap();
+  }, [fetchBansMap]);
+
+  const handleOpenBanModal = (user, e) => {
+    if (e) e.stopPropagation();
+    setBanTarget({
+      userId: user.userId,
+      username: user.username || '',
+      displayName: user.displayName || user.username || user.userId
+    });
+    setBanReason('');
+  };
+
+  const handleConfirmBan = async (e) => {
+    e?.preventDefault();
+    if (!banTarget) return;
+    setBanSubmitting(true);
+    try {
+      const res = await api.banUser({
+        userId: banTarget.userId,
+        username: banTarget.username,
+        displayName: banTarget.displayName,
+        reason: banReason.trim()
+      });
+      setBanTarget(null);
+      setBanReason('');
+      showBanNotice('success', res.message || `Đã ban ${banTarget.userId}.`);
+      await fetchBansMap();
+      onBansChange?.();
+    } catch (err) {
+      showBanNotice('error', err.message || 'Không thể ban người dùng.');
+    } finally {
+      setBanSubmitting(false);
+    }
+  };
+
+  const handleQuickUnban = async (user, e) => {
+    if (e) e.stopPropagation();
+    setBanSubmitting(true);
+    try {
+      const res = await api.unbanUser(user.userId);
+      showBanNotice('success', res.message || `Đã gỡ ban cho ${user.userId}.`);
+      await fetchBansMap();
+      onBansChange?.();
+    } catch (err) {
+      showBanNotice('error', err.message || 'Không thể gỡ ban người dùng.');
+    } finally {
+      setBanSubmitting(false);
+    }
+  };
 
   // Debounce search input
   useEffect(() => {
@@ -377,11 +462,43 @@ export default function AnalyticsPage() {
                             </div>
                           )}
                           <div className="min-w-0">
-                            <div className="text-xs font-semibold text-white truncate">
-                              {log.displayName || log.username}
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-semibold text-white truncate">
+                                {log.displayName || log.username}
+                              </span>
+                              {bannedMap.has(log.userId) && (
+                                <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-400 border border-rose-500/30 text-[9px] font-bold">
+                                  ĐÃ BAN
+                                </span>
+                              )}
                             </div>
-                            <div className="text-[11px] text-slate-400 font-mono truncate">
-                              @{log.username} • ID: {log.userId}
+                            <div className="flex items-center gap-2 mt-0.5 flex-wrap">
+                              <div className="text-[11px] text-slate-400 font-mono truncate">
+                                @{log.username} • ID: {log.userId}
+                              </div>
+                              {(!adminId || log.userId !== adminId) && (
+                                bannedMap.has(log.userId) ? (
+                                  <button
+                                    onClick={(e) => handleQuickUnban(log, e)}
+                                    disabled={banSubmitting}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 text-[10px] font-medium cursor-pointer"
+                                    title="Gỡ ban người dùng này"
+                                  >
+                                    <ShieldCheck className="w-2.5 h-2.5" strokeWidth={1.75} />
+                                    Gỡ ban
+                                  </button>
+                                ) : (
+                                  <button
+                                    onClick={(e) => handleOpenBanModal(log, e)}
+                                    disabled={banSubmitting}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 text-[10px] font-medium cursor-pointer"
+                                    title="Ban người dùng này"
+                                  >
+                                    <Ban className="w-2.5 h-2.5" strokeWidth={1.75} />
+                                    Ban
+                                  </button>
+                                )
+                              )}
                             </div>
                           </div>
                         </div>
@@ -681,12 +798,13 @@ export default function AnalyticsPage() {
                   <th className="py-3 px-4 font-semibold">Lệnh hay dùng</th>
                   <th className="py-3 px-4 font-semibold hidden sm:table-cell">Nguồn</th>
                   <th className="py-3 px-4 font-semibold text-right hidden md:table-cell">Gần nhất</th>
+                  <th className="py-3 px-4 font-semibold text-right">Quyền</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60 text-sm">
                 {usersData.items.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-12 text-center text-slate-400 text-sm">
+                    <td colSpan={7} className="py-12 text-center text-slate-400 text-sm">
                       {loading ? 'Đang tải bảng xếp hạng...' : 'Không tìm thấy người dùng phù hợp.'}
                     </td>
                   </tr>
@@ -724,7 +842,14 @@ export default function AnalyticsPage() {
                             </div>
                           )}
                           <div className="min-w-0">
-                            <div className="font-medium text-white truncate max-w-[160px]">{u.displayName || u.username}</div>
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-medium text-white truncate max-w-[140px]">{u.displayName || u.username}</span>
+                              {bannedMap.has(u.userId) && (
+                                <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-400 border border-rose-500/30 text-[9px] font-bold shrink-0">
+                                  BAN
+                                </span>
+                              )}
+                            </div>
                             <div className="text-[11px] text-slate-400 font-mono truncate max-w-[160px]">@{u.username}</div>
                           </div>
                         </div>
@@ -748,6 +873,33 @@ export default function AnalyticsPage() {
                           <Clock className="w-3 h-3" strokeWidth={1.75} />
                           {formatTimeAgo(u.lastUsedAt)}
                         </span>
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                        {adminId && u.userId === adminId ? (
+                          <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                            ADMIN
+                          </span>
+                        ) : bannedMap.has(u.userId) ? (
+                          <button
+                            onClick={(e) => handleQuickUnban(u, e)}
+                            disabled={banSubmitting}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 text-[11px] font-medium cursor-pointer"
+                            title="Gỡ ban người dùng này"
+                          >
+                            <ShieldCheck className="w-3 h-3" strokeWidth={1.75} />
+                            <span>Gỡ ban</span>
+                          </button>
+                        ) : (
+                          <button
+                            onClick={(e) => handleOpenBanModal(u, e)}
+                            disabled={banSubmitting}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 text-[11px] font-medium cursor-pointer"
+                            title="Cấm người dùng này dùng bot"
+                          >
+                            <Ban className="w-3 h-3" strokeWidth={1.75} />
+                            <span>Ban</span>
+                          </button>
+                        )}
                       </td>
                     </tr>
                   ))
@@ -867,8 +1019,130 @@ export default function AnalyticsPage() {
                 </span>
                 <span>Lần cuối: {formatTimeAgo(selectedUser.lastUsedAt)}</span>
               </div>
+
+              {(!adminId || selectedUser.userId !== adminId) && (
+                <div className="pt-2 border-t border-slate-800 flex items-center justify-between gap-3">
+                  {bannedMap.has(selectedUser.userId) ? (
+                    <>
+                      <div className="text-xs text-rose-300 truncate">
+                        Đang bị ban{bannedMap.get(selectedUser.userId)?.reason ? `: ${bannedMap.get(selectedUser.userId).reason}` : ''}
+                      </div>
+                      <button
+                        onClick={() => handleQuickUnban(selectedUser)}
+                        disabled={banSubmitting}
+                        className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.75} />
+                        <span>Gỡ ban</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <span className="text-xs text-slate-400">Trạng thái: Được phép dùng bot</span>
+                      <button
+                        onClick={() => handleOpenBanModal(selectedUser)}
+                        disabled={banSubmitting}
+                        className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+                      >
+                        <Ban className="w-3.5 h-3.5" strokeWidth={1.75} />
+                        <span>Ban người dùng này</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Modal nhập lý do Ban nhanh */}
+      {banTarget && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setBanTarget(null)}
+        >
+          <form
+            onSubmit={handleConfirmBan}
+            className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-5 border-b border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <Ban className="w-5 h-5 text-rose-400" strokeWidth={1.75} />
+                <h4 className="font-semibold text-white">Cấm người dùng sử dụng bot</h4>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBanTarget(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" strokeWidth={1.75} />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <p className="text-sm text-slate-300">
+                Người dùng <strong className="text-white">{banTarget.displayName}</strong>{' '}
+                (<code className="font-mono text-xs text-slate-300">{banTarget.userId}</code>) sẽ bị chặn im lặng hoàn toàn ở mọi nơi (Slash, Prefix, DM, nút bấm, menu).
+              </p>
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1.5">Lý do cấm (không bắt buộc)</label>
+                <input
+                  type="text"
+                  value={banReason}
+                  onChange={(e) => setBanReason(e.target.value)}
+                  placeholder="VD: Spam lệnh, lạm dụng bot..."
+                  maxLength={500}
+                  autoFocus
+                  className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-rose-500/50"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setBanTarget(null)}
+                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium cursor-pointer"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  disabled={banSubmitting}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+                >
+                  <Ban className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  <span>{banSubmitting ? 'Đang ban...' : 'Xác nhận Ban'}</span>
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Toast thông báo Ban/Unban nhanh */}
+      {banNotice && (
+        <div
+          className={`fixed bottom-5 right-5 z-[70] flex items-center gap-2.5 px-4 py-3 rounded-xl border text-sm shadow-2xl ${
+            banNotice.type === 'success'
+              ? 'bg-slate-900 border-emerald-500/40 text-emerald-300'
+              : 'bg-slate-900 border-rose-500/40 text-rose-300'
+          }`}
+        >
+          {banNotice.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+          ) : (
+            <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+          )}
+          <span>{banNotice.text}</span>
+          <button
+            onClick={() => setBanNotice(null)}
+            className="p-0.5 rounded hover:bg-slate-800 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" strokeWidth={1.75} />
+          </button>
         </div>
       )}
     </div>

@@ -20,6 +20,7 @@ const {
   ensureWorthLoaded
 } = require('../helpers/itemHelper');
 const { getCustomEmoji } = require('../helpers/utils');
+const banHelper = require('../helpers/banHelper');
 
 module.exports = {
   data: new SlashCommandBuilder()
@@ -173,6 +174,11 @@ module.exports = {
     });
 
     collector.on('collect', async componentInteraction => {
+      // Chặn im lặng hoàn toàn người dùng bị ban khỏi mọi thao tác menu/nút bấm
+      if (banHelper.isUserBanned(componentInteraction.user?.id)) {
+        return;
+      }
+
       try {
         // Chỉ cho phép người thực hiện lệnh tương tác
         if (componentInteraction.user.id !== targetUserId) {

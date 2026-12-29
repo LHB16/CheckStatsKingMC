@@ -10,7 +10,8 @@ import {
   Layers,
   RotateCcw,
   Globe,
-  BarChart3
+  BarChart3,
+  Ban
 } from 'lucide-react';
 
 export default function Sidebar({ activeTab, setActiveTab, onLogout, stats = {} }) {
@@ -67,6 +68,13 @@ export default function Sidebar({ activeTab, setActiveTab, onLogout, stats = {} 
       icon: BarChart3,
       badge: stats.analyticsUsers !== undefined ? `${stats.analyticsUsers}u` : null,
       badgeColor: 'bg-amber-500/10 text-amber-400 border-amber-500/30'
+    },
+    {
+      id: 'bans',
+      label: 'Người dùng bị ban',
+      icon: Ban,
+      badge: stats.totalBans !== undefined ? String(stats.totalBans) : null,
+      badgeColor: stats.totalBans > 0 ? 'bg-rose-500/10 text-rose-400 border-rose-500/30' : 'bg-slate-800 text-slate-400 border-slate-700'
     },
     {
       id: 'guilds',

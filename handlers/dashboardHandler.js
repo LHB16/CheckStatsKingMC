@@ -21,6 +21,7 @@ const masterElection = require('../helpers/masterElection');
 const configHelper = require('../helpers/configHelper');
 const proxyManager = require('../helpers/proxyManager');
 const analyticsHelper = require('../helpers/analyticsHelper');
+const banHelper = require('../helpers/banHelper');
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -241,6 +242,9 @@ async function handleDashboardRequest(req, res, context) {
             },
             guilds: {
               total: guildsCount
+            },
+            bans: {
+              total: banHelper.getBannedCount()
             },
             proxies: proxyManager.getSummary(),
             master: await masterElection.getStatus(),
@@ -1189,6 +1193,82 @@ async function handleDashboardRequest(req, res, context) {
         return sendJson(res, 200, { success: true, data });
       } catch (err) {
         return sendJson(res, 500, { success: false, error: err.message });
+      }
+    }
+
+    // ==========================================
+    // BANNED USERS API ROUTES
+    // ==========================================
+    if (pathname === '/api/bans' && method === 'GET') {
+      try {
+        const items = banHelper.listBannedUsers();
+        return sendJson(res, 200, {
+          success: true,
+          data: {
+            items,
+            total: items.length,
+            adminId: banHelper.getAdminId()
+          }
+        });
+      } catch (err) {
+        return sendJson(res, 500, { success: false, error: err.message });
+      }
+    }
+
+    if (pathname === '/api/bans' && method === 'POST') {
+      try {
+        const body = await parseJsonBody(req);
+        const rawUserId = body.userId || '';
+        const cleanId = banHelper.normalizeUserId(rawUserId);
+        let username = String(body.username || '').trim();
+        let displayName = String(body.displayName || '').trim();
+
+        if (banHelper.isValidUserId(cleanId) && (!username || !displayName) && discordClient && discordClient.users) {
+          try {
+            const fetched = await discordClient.users.fetch(cleanId);
+            if (fetched) {
+              if (!username) username = fetched.username || '';
+              if (!displayName) displayName = fetched.globalName || fetched.username || '';
+            }
+          } catch (_) {}
+        }
+
+        const result = await banHelper.banUser({
+          userId: cleanId,
+          username,
+          displayName,
+          reason: body.reason || '',
+          bannedBy: 'dashboard'
+        });
+
+        return sendJson(res, 200, {
+          success: true,
+          message: result.alreadyBanned
+            ? `Đã cập nhật lệnh ban cho người dùng ${result.record.userId}.`
+            : `Đã cấm vĩnh viễn người dùng ${result.record.userId} sử dụng bot.`,
+          data: result.record,
+          alreadyBanned: result.alreadyBanned,
+          persistedToMongo: result.persistedToMongo
+        });
+      } catch (err) {
+        return sendJson(res, 400, { success: false, error: err.message });
+      }
+    }
+
+    const banUserMatch = pathname.match(/^\/api\/bans\/([^/]+)$/);
+    if (banUserMatch && method === 'DELETE') {
+      try {
+        const userId = decodeURIComponent(banUserMatch[1]);
+        const result = await banHelper.unbanUser(userId);
+        return sendJson(res, 200, {
+          success: true,
+          message: result.removed
+            ? `Đã gỡ cấm người dùng ${result.userId}.`
+            : `Người dùng ${result.userId} không nằm trong danh sách bị cấm.`,
+          data: result
+        });
+      } catch (err) {
+        return sendJson(res, 400, { success: false, error: err.message });
       }
     }
 

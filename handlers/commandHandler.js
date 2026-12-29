@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { REST, Routes, Collection, MessageFlags, MessageFlagsBitField, MessagePayload } = require('discord.js');
 const analyticsHelper = require('../helpers/analyticsHelper');
+const banHelper = require('../helpers/banHelper');
 
 function withEphemeralFlags(options) {
   if (options instanceof MessagePayload) {
@@ -134,6 +135,11 @@ class CommandHandler {
   // Xử lý sự kiện Interaction
   async handleInteraction(interaction) {
     if (!interaction.isChatInputCommand()) return;
+
+    // Phòng vệ kép: chặn im lặng hoàn toàn người dùng bị ban
+    if (banHelper.isUserBanned(interaction.user?.id)) {
+      return;
+    }
 
     // Mặc định mọi phản hồi Slash Command đều là tin nhắn riêng tư (chỉ người gõ lệnh nhìn thấy)
     attachEphemeralInteractionDefaults(interaction);

@@ -123,7 +123,7 @@ let Client, GatewayIntentBits, Partials, ActivityType, MessageFlags;
 let QueueDispatcher, CommandHandler, handleReportButtons, sendBanAlert, configHelper;
 let handleAiChatMessage, handleMathMessage, isMathExpression, detectMessageIntent, trackerHelper;
 let handleTrackerButtons, buildTrackerOverviewMessage, handlePaginationButtons, handleProxyButtons;
-let getCustomEmoji, handleDashboardRequest, syncDiscordGuilds, renderManager, wispbyteManager, botHostingManager, masterElection, itemHelper, proxyManager, proxy5stars, analyticsHelper;
+let getCustomEmoji, handleDashboardRequest, syncDiscordGuilds, renderManager, wispbyteManager, botHostingManager, masterElection, itemHelper, proxyManager, proxy5stars, analyticsHelper, banHelper;
 
 if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
   ({ Client, GatewayIntentBits, Partials, ActivityType, MessageFlags } = require('discord.js'));
@@ -148,6 +148,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
   proxy5stars = require('./helpers/proxy5starsHelper');
   ({ handleProxyButtons } = require('./handlers/proxyButtonHandler'));
   analyticsHelper = require('./helpers/analyticsHelper');
+  banHelper = require('./helpers/banHelper');
 }
 
 // Cấu hình định danh Vệ tinh (Satellite Worker cho Wispbyte)
@@ -1012,7 +1013,14 @@ if (shouldSkipMongoOnWispbyte) {
         global.maintenanceMessage = syncedMaintenance.maintenanceMessage;
         syncTrackerSchedulerState(queueDispatcher);
       }
+      if (banHelper) {
+        await banHelper.syncFromMongo();
+        banHelper.startAutoSync();
+      }
       syncMasterKeepalive().catch(() => {});
+    }
+    if (banHelper) {
+      banHelper.startAutoSync();
     }
     if (queueDispatcher) {
       await queueDispatcher.initWorkers();
@@ -2117,6 +2125,11 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       return;
     }
 
+    // Chặn im lặng hoàn toàn người dùng bị ban (bất kể mọi trường hợp: slash, button, menu, modal)
+    if (banHelper && banHelper.isUserBanned(interaction.user?.id)) {
+      return;
+    }
+
     const isAdmin = Boolean(ADMIN_ID && interaction.user.id === ADMIN_ID);
 
     // Chặn Slash Commands khi bảo trì
@@ -2184,6 +2197,11 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
     // Chặn nếu là Master Node nhưng không phải Active Leader (Standby)
     if (BOT_ROLE === 'master' && !masterElection.isLeader) {
+      return;
+    }
+
+    // Chặn im lặng hoàn toàn người dùng bị ban (bất kể lệnh ?, DM, AI, toán học hay ngữ cảnh nào)
+    if (banHelper && banHelper.isUserBanned(message.author?.id)) {
       return;
     }
 
@@ -2393,7 +2411,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
     try {
       if (command === 'help') {
-         await safeSend(message.channel, '**Danh sách lệnh Admin:**\n- `!master [status/switch]`: Xem hoặc chuyển đổi quyền giữa 2 Master (Active / Standby)\n- `!status` hoặc `!workers`: Xem danh sách và trạng thái toàn bộ Workers (Local, Remote Render & Satellite Wispbyte)\n- `!worker <off|on> <stt|tên_worker|all>`: Tắt/Bật kết nối Minecraft Bot vào server (tiến trình Worker vẫn chạy bình thường)\n- `!proxy [list/mode/add/shared/remove/test/rotate/rebalance/help]`: Quản lý Proxy dùng chung hoặc tự phân phối nhiều Proxy cho Workers\n- `!proxy5stars` / `!p5s` / `!admin`: Mở Sticky DM điều khiển Proxy5Stars (số dư, nạp tiền, gia hạn, đổi proxy, đồng bộ)\n- `!bothost [list/add/deploy/remind/delete]`: Quản lý Worker trên Bot-Hosting.net & tự động gửi link nhắc hạn 8h sáng\n- `!wispbyte [list/add/remove/check]`: Quản lý đa tài khoản Wispbyte & tự động truy cập Client Panel 24h/lần\n- `!restart [keep|rename] [stt|tên_worker|all]`: Khởi động lại Bot (mặc định `keep` giữ nguyên tên; dùng `rename` để random tên + mật khẩu mới cho 1 hoặc tất cả Worker)\n- `!mode` hoặc `!render`: Chuyển đổi chế độ hiển thị danh sách (Text / Image)\n- `!toggle off/on [lời nhắn]`: Bật/tắt việc nhận Slash Commands từ user khác.\n- `!ai off/on [lời nhắn]`: Bật/tắt tính năng trò chuyện AI với người dùng.\n- `!tracker off/on` (hoặc `!track off/on`): Tắt/bật toàn bộ tính năng theo dõi số dư (ẩn nút & dừng lịch)\n- `!tracker [trang]`: Xem danh sách và trạng thái theo dõi số dư định kỳ (phân trang)\n- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n- `!tracker check`: Kích hoạt vòng lặp check bal cho các người chơi ngay lập tức\n- `!access` / `!channel` / `!role`: Bật/tắt & cấu hình giới hạn 1 kênh server chính, Role hợp lệ và khóa quyền xem/chat trên kênh Discord\n- `!thongke [cmd|top|user|today|7d|30d|help]`: Xem thống kê lệnh dùng nhiều nhất, số người dùng & bảng xếp hạng người dùng');
+         await safeSend(message.channel, '**Danh sách lệnh Admin:**\n- `!master [status/switch]`: Xem hoặc chuyển đổi quyền giữa 2 Master (Active / Standby)\n- `!status` hoặc `!workers`: Xem danh sách và trạng thái toàn bộ Workers (Local, Remote Render & Satellite Wispbyte)\n- `!worker <off|on> <stt|tên_worker|all>`: Tắt/Bật kết nối Minecraft Bot vào server (tiến trình Worker vẫn chạy bình thường)\n- `!proxy [list/mode/add/shared/remove/test/rotate/rebalance/help]`: Quản lý Proxy dùng chung hoặc tự phân phối nhiều Proxy cho Workers\n- `!proxy5stars` / `!p5s` / `!admin`: Mở Sticky DM điều khiển Proxy5Stars (số dư, nạp tiền, gia hạn, đổi proxy, đồng bộ)\n- `!bothost [list/add/deploy/remind/delete]`: Quản lý Worker trên Bot-Hosting.net & tự động gửi link nhắc hạn 8h sáng\n- `!wispbyte [list/add/remove/check]`: Quản lý đa tài khoản Wispbyte & tự động truy cập Client Panel 24h/lần\n- `!restart [keep|rename] [stt|tên_worker|all]`: Khởi động lại Bot (mặc định `keep` giữ nguyên tên; dùng `rename` để random tên + mật khẩu mới cho 1 hoặc tất cả Worker)\n- `!mode` hoặc `!render`: Chuyển đổi chế độ hiển thị danh sách (Text / Image)\n- `!toggle off/on [lời nhắn]`: Bật/tắt việc nhận Slash Commands từ user khác.\n- `!ai off/on [lời nhắn]`: Bật/tắt tính năng trò chuyện AI với người dùng.\n- `!tracker off/on` (hoặc `!track off/on`): Tắt/bật toàn bộ tính năng theo dõi số dư (ẩn nút & dừng lịch)\n- `!tracker [trang]`: Xem danh sách và trạng thái theo dõi số dư định kỳ (phân trang)\n- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n- `!tracker check`: Kích hoạt vòng lặp check bal cho các người chơi ngay lập tức\n- `!access` / `!channel` / `!role`: Bật/tắt & cấu hình giới hạn 1 kênh server chính, Role hợp lệ và khóa quyền xem/chat trên kênh Discord\n- `!ban <@user|user_id> [lý do]`: Cấm người dùng sử dụng bot vĩnh viễn (im lặng mọi nơi)\n- `!unban <@user|user_id>`: Gỡ cấm người dùng\n- `!banlist [trang]` (hoặc `!bans`): Xem danh sách người dùng đang bị cấm\n- `!thongke [cmd|top|user|today|7d|30d|help]`: Xem thống kê lệnh dùng nhiều nhất, số người dùng & bảng xếp hạng người dùng');
       } else if (command === 'proxy' || command === 'proxies') {
          const sub = (args.shift() || 'list').toLowerCase();
          if (sub === 'help') {
@@ -3526,6 +3544,87 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
          }
 
          return await safeSend(message.channel, formatAccessOverview());
+      } else if (command === 'ban') {
+         const rawTarget = args.shift() || '';
+         const reason = args.join(' ').trim();
+         if (!rawTarget) {
+           return await safeSend(message.channel, '⚠️ Cú pháp: `!ban <@user|user_id> [lý do]`\nVí dụ: `!ban 123456789012345678 Spam lệnh`');
+         }
+         const targetId = banHelper.normalizeUserId(rawTarget);
+         if (!banHelper.isValidUserId(targetId)) {
+           return await safeSend(message.channel, `⚠️ User ID \`${rawTarget}\` không hợp lệ! Hãy nhập @mention hoặc ID Discord (15–22 chữ số).`);
+         }
+         let fetchedUser = null;
+         try {
+           fetchedUser = await client.users.fetch(targetId);
+         } catch (_) {}
+         try {
+           const result = await banHelper.banUser({
+             userId: targetId,
+             username: fetchedUser?.username || '',
+             displayName: fetchedUser?.globalName || fetchedUser?.username || '',
+             reason,
+             bannedBy: message.author.id
+           });
+           const label = result.record.username
+             ? `**${result.record.displayName || result.record.username}** (\`@${result.record.username}\` • \`${result.record.userId}\`)`
+             : `\`${result.record.userId}\``;
+           const mongoNote = result.persistedToMongo
+             ? ''
+             : '\n⚠️ *MongoDB hiện chưa kết nối — bản ghi đang lưu tạm ở local fallback.*';
+           const actionLabel = result.alreadyBanned ? 'Đã cập nhật lệnh ban cho' : 'Đã cấm vĩnh viễn';
+           return await safeSend(
+             message.channel,
+             `🚫 ${actionLabel} ${label} không được sử dụng bot (im lặng hoàn toàn ở mọi nơi).` +
+             `${result.record.reason ? `\n• Lý do: ${result.record.reason}` : ''}` +
+             mongoNote
+           );
+         } catch (banErr) {
+           return await safeSend(message.channel, `❌ ${banErr.message}`);
+         }
+      } else if (command === 'unban') {
+         const rawTarget = args.shift() || '';
+         if (!rawTarget) {
+           return await safeSend(message.channel, '⚠️ Cú pháp: `!unban <@user|user_id>`');
+         }
+         const targetId = banHelper.normalizeUserId(rawTarget);
+         if (!banHelper.isValidUserId(targetId)) {
+           return await safeSend(message.channel, `⚠️ User ID \`${rawTarget}\` không hợp lệ!`);
+         }
+         try {
+           const result = await banHelper.unbanUser(targetId);
+           if (!result.removed) {
+             return await safeSend(message.channel, `ℹ️ Người dùng \`${targetId}\` hiện không nằm trong danh sách bị cấm.`);
+           }
+           const prev = result.previousRecord;
+           const label = prev?.username
+             ? `**${prev.displayName || prev.username}** (\`@${prev.username}\` • \`${targetId}\`)`
+             : `\`${targetId}\``;
+           return await safeSend(message.channel, `✅ Đã gỡ cấm cho ${label}. Người dùng có thể sử dụng lại bot bình thường.`);
+         } catch (unbanErr) {
+           return await safeSend(message.channel, `❌ ${unbanErr.message}`);
+         }
+      } else if (command === 'banlist' || command === 'bans') {
+         const list = banHelper.listBannedUsers();
+         if (list.length === 0) {
+           return await safeSend(message.channel, '✅ Hiện tại không có người dùng nào bị cấm sử dụng bot.');
+         }
+         const pageSize = 15;
+         const totalPages = Math.max(1, Math.ceil(list.length / pageSize));
+         const requestedPage = Math.max(1, Math.min(totalPages, parseInt(args[0], 10) || 1));
+         const slice = list.slice((requestedPage - 1) * pageSize, requestedPage * pageSize);
+         const lines = slice.map((u, idx) => {
+           const stt = (requestedPage - 1) * pageSize + idx + 1;
+           const namePart = u.username ? `**${u.displayName || u.username}** (\`@${u.username}\`) • ` : '';
+           const reasonPart = u.reason ? ` — Lý do: *${u.reason}*` : '';
+           const timePart = u.bannedAt
+             ? new Date(u.bannedAt).toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })
+             : 'Không rõ';
+           return `${stt}. ${namePart}\`${u.userId}\`${reasonPart}\n   └─ Ban lúc: ${timePart}`;
+         });
+         const header = `🚫 **Danh sách người dùng bị cấm (${list.length}):** — Trang ${requestedPage}/${totalPages}`;
+         const footer = totalPages > 1 ? `\n\n*Gõ \`!banlist <trang>\` để xem các trang khác.*` : '';
+         return await safeSend(message.channel, `${header}\n${lines.join('\n')}${footer}`);
       }
     } catch (cmdErr) {
       console.error('[Admin-Debug] Lỗi gửi tin nhắn trả lời:', cmdErr);

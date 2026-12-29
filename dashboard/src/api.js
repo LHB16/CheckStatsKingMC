@@ -196,5 +196,15 @@ export const api = {
   getAnalyticsLogs: ({ range = 'all', page = 1, limit = 30, search = '', source = 'all', status = 'all' } = {}) =>
     apiFetch(
       `/api/analytics/logs?range=${encodeURIComponent(range)}&page=${encodeURIComponent(page)}&limit=${encodeURIComponent(limit)}&search=${encodeURIComponent(search)}&source=${encodeURIComponent(source)}&status=${encodeURIComponent(status)}`
-    )
+    ),
+
+  // Banned Users / Quản lý cấm người dùng
+  getBans: () => apiFetch('/api/bans'),
+  banUser: (payload) => apiFetch('/api/bans', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  }),
+  unbanUser: (userId) => apiFetch(`/api/bans/${encodeURIComponent(userId)}`, {
+    method: 'DELETE'
+  })
 };
