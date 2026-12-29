@@ -23,7 +23,13 @@ import {
   AlertCircle,
   Plus,
   Ban,
-  UserCheck
+  UserCheck,
+  Hash,
+  KeyRound,
+  Lock,
+  Unlock,
+  Info,
+  X
 } from 'lucide-react';
 import { api } from '../api';
 
@@ -33,12 +39,16 @@ export default function GuildsPage() {
   const [searchTerm, setSearchTerm] = useState('');
   const [copiedId, setCopiedId] = useState(null);
 
-  // Cấu hình Whitelist & Blacklist & Link mời
+  // Cấu hình Whitelist, Blacklist, Kênh & Role server chính
   const [config, setConfig] = useState({
     restrictionMode: 'whitelist', // 'whitelist' | 'blacklist' | 'membership' | 'none'
     mainGuildId: '1515285801091731517',
     whitelistGuildIds: ['1515285801091731517'],
     blacklistGuildIds: [],
+    channelRestrictionEnabled: true,
+    allowedChannelId: '',
+    roleRestrictionEnabled: false,
+    allowedRoleIds: [],
     discordInviteUrl: 'https://discord.gg/apMrvJAPy',
     serverRestrictionName: 'KZ Sì to'
   });
@@ -50,6 +60,19 @@ export default function GuildsPage() {
   // Text tạm để chỉnh sửa ID ngăn cách bởi dấu phẩy
   const [whitelistInput, setWhitelistInput] = useState('1515285801091731517');
   const [blacklistInput, setBlacklistInput] = useState('');
+  const [allowedRolesInput, setAllowedRolesInput] = useState('');
+
+  // Dữ liệu Kênh & Role tải từ Server chính
+  const [mainResources, setMainResources] = useState({
+    guild: null,
+    channels: [],
+    roles: [],
+    botCanManagePermissions: false,
+    error: ''
+  });
+  const [resourcesLoading, setResourcesLoading] = useState(false);
+  const [permSyncing, setPermSyncing] = useState(false);
+  const [permNotice, setPermNotice] = useState(null); // { type: 'success' | 'error', text: string }
 
   // Phân trang: 25 server 1 trang
   const [currentPage, setCurrentPage] = useState(1);
@@ -67,6 +90,26 @@ export default function GuildsPage() {
     }
   };
 
+  const fetchMainResources = async (targetGuildId = '') => {
+    setResourcesLoading(true);
+    try {
+      const res = await api.getMainGuildResources(targetGuildId);
+      if (res.data) {
+        setMainResources({
+          guild: res.data.guild || null,
+          channels: res.data.channels || [],
+          roles: res.data.roles || [],
+          botCanManagePermissions: Boolean(res.data.botCanManagePermissions),
+          error: res.data.error || ''
+        });
+      }
+    } catch (err) {
+      setMainResources(prev => ({ ...prev, error: err.message || 'Không thể tải danh sách kênh & role.' }));
+    } finally {
+      setResourcesLoading(false);
+    }
+  };
+
   const fetchConfig = async () => {
     setConfigLoading(true);
     try {
@@ -74,16 +117,24 @@ export default function GuildsPage() {
       if (res.data) {
         const wl = res.data.whitelistGuildIds || (res.data.allowedGuildId ? [res.data.allowedGuildId] : ['1515285801091731517']);
         const bl = res.data.blacklistGuildIds || [];
+        const roles = res.data.allowedRoleIds || [];
+        const resolvedMainId = res.data.mainGuildId || wl[0] || '1515285801091731517';
         setConfig({
           restrictionMode: res.data.restrictionMode || 'whitelist',
-          mainGuildId: res.data.mainGuildId || wl[0] || '1515285801091731517',
+          mainGuildId: resolvedMainId,
           whitelistGuildIds: wl,
           blacklistGuildIds: bl,
+          channelRestrictionEnabled: res.data.channelRestrictionEnabled !== false,
+          allowedChannelId: res.data.allowedChannelId || '',
+          roleRestrictionEnabled: Boolean(res.data.roleRestrictionEnabled),
+          allowedRoleIds: roles,
           discordInviteUrl: res.data.discordInviteUrl || 'https://discord.gg/apMrvJAPy',
           serverRestrictionName: res.data.serverRestrictionName || 'KZ Sì to'
         });
         setWhitelistInput(wl.join(', '));
         setBlacklistInput(bl.join(', '));
+        setAllowedRolesInput(roles.join(', '));
+        fetchMainResources(resolvedMainId);
       }
     } catch (err) {
       console.warn('Lỗi tải cấu hình giới hạn máy chủ:', err.message);
@@ -97,19 +148,80 @@ export default function GuildsPage() {
     fetchConfig();
   }, []);
 
+  const parseIdList = (raw) =>
+    Array.from(new Set(String(raw || '').split(/[,;\s]+/).map(id => id.trim()).filter(Boolean)));
+
+  const handleToggleAllowedRole = (roleId) => {
+    const current = parseIdList(allowedRolesInput);
+    const next = current.includes(roleId)
+      ? current.filter(id => id !== roleId)
+      : [...current, roleId];
+    setAllowedRolesInput(next.join(', '));
+    setConfig(prev => ({ ...prev, allowedRoleIds: next }));
+  };
+
+  const handleSyncChannelPermissions = async () => {
+    setPermSyncing(true);
+    setPermNotice(null);
+    const parsedRoles = parseIdList(allowedRolesInput);
+    try {
+      const res = await api.syncMainChannelPermissions({
+        guildId: config.mainGuildId,
+        channelId: config.allowedChannelId,
+        roleIds: parsedRoles
+      });
+      setPermNotice({
+        type: 'success',
+        text: res.message || 'Đã khóa quyền kênh thành công!'
+      });
+    } catch (err) {
+      setPermNotice({
+        type: 'error',
+        text: err.message || 'Không thể đồng bộ khóa quyền kênh.'
+      });
+    } finally {
+      setPermSyncing(false);
+    }
+  };
+
+  const handleUnlockChannelPermissions = async () => {
+    setPermSyncing(true);
+    setPermNotice(null);
+    try {
+      const res = await api.unlockMainChannelPermissions({
+        guildId: config.mainGuildId,
+        channelId: config.allowedChannelId
+      });
+      setPermNotice({
+        type: 'success',
+        text: res.message || 'Đã mở khóa quyền kênh về mặc định server!'
+      });
+    } catch (err) {
+      setPermNotice({
+        type: 'error',
+        text: err.message || 'Không thể mở khóa quyền kênh.'
+      });
+    } finally {
+      setPermSyncing(false);
+    }
+  };
+
   const handleSaveConfig = async (e) => {
     if (e) e.preventDefault();
     setSavingConfig(true);
     setSaveError(null);
     setSaveSuccess(false);
 
-    const parsedWhitelist = Array.from(new Set(whitelistInput.split(/[,;\s]+/).map(id => id.trim()).filter(Boolean)));
-    const parsedBlacklist = Array.from(new Set(blacklistInput.split(/[,;\s]+/).map(id => id.trim()).filter(Boolean)));
+    const parsedWhitelist = parseIdList(whitelistInput);
+    const parsedBlacklist = parseIdList(blacklistInput);
+    const parsedAllowedRoles = parseIdList(allowedRolesInput);
 
     const payload = {
       ...config,
+      allowedChannelId: String(config.allowedChannelId || '').trim(),
       whitelistGuildIds: parsedWhitelist,
-      blacklistGuildIds: parsedBlacklist
+      blacklistGuildIds: parsedBlacklist,
+      allowedRoleIds: parsedAllowedRoles
     };
 
     try {
@@ -118,6 +230,7 @@ export default function GuildsPage() {
         setConfig(res.data);
         setWhitelistInput((res.data.whitelistGuildIds || []).join(', '));
         setBlacklistInput((res.data.blacklistGuildIds || []).join(', '));
+        setAllowedRolesInput((res.data.allowedRoleIds || []).join(', '));
       }
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 3000);
@@ -456,6 +569,271 @@ export default function GuildsPage() {
             </div>
           </div>
 
+          {/* Giới Hạn 1 Kênh & Role Hợp Lệ Trong Server Chính */}
+          <div className="pt-3 border-t border-slate-800/80 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Lock className="w-4 h-4 text-amber-400" strokeWidth={1.75} />
+                <div>
+                  <h4 className="text-xs font-bold text-white">
+                    Giới Hạn 1 Kênh & Role Hợp Lệ (Server Chính)
+                  </h4>
+                  <p className="text-[11px] text-slate-400">
+                    Bật/tắt độc lập Channel ID và Role ID. Lệnh tiền tố <code className="text-slate-300">?</code> ngoài phạm vi sẽ im lặng hoàn toàn; Slash Command <code className="text-slate-300">/</code> báo ẩn.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => fetchMainResources(config.mainGuildId)}
+                disabled={resourcesLoading}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 text-[11px] font-medium border border-slate-700 transition-all cursor-pointer self-start sm:self-auto"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-slate-400 ${resourcesLoading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
+                <span>Tải Kênh & Role từ Server Chính</span>
+              </button>
+            </div>
+
+            {mainResources.error && (
+              <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[11px]">
+                <AlertCircle className="w-4 h-4 flex-shrink-0" strokeWidth={1.75} />
+                <span>{mainResources.error} (Bạn vẫn có thể nhập thủ công Channel ID / Role ID bên dưới.)</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Khối 1: Channel ID */}
+              <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Hash className="w-4 h-4 text-emerald-400" strokeWidth={1.75} />
+                    <span className="text-xs font-bold text-white">Giới Hạn 1 Kênh (Channel ID)</span>
+                  </div>
+
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={config.channelRestrictionEnabled}
+                    onClick={() => setConfig(prev => ({ ...prev, channelRestrictionEnabled: !prev.channelRestrictionEnabled }))}
+                    className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors cursor-pointer ${
+                      config.channelRestrictionEnabled ? 'bg-emerald-500' : 'bg-slate-700'
+                    }`}
+                    title="Bật/tắt giới hạn 1 kênh"
+                  >
+                    <span
+                      className="inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform"
+                      style={{ transform: config.channelRestrictionEnabled ? 'translateX(18px)' : 'translateX(3px)' }}
+                    />
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  {!config.channelRestrictionEnabled ? (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-slate-400 text-[10px] font-semibold">
+                      Đang TẮT
+                    </span>
+                  ) : String(config.allowedChannelId || '').trim() ? (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[10px] font-semibold">
+                      <CheckCircle2 className="w-3 h-3" strokeWidth={1.75} />
+                      Đang BẬT • Áp dụng
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[10px] font-semibold">
+                      <Info className="w-3 h-3" strokeWidth={1.75} />
+                      Đang BẬT • Chưa điền ID (chưa chặn)
+                    </span>
+                  )}
+                </div>
+
+                {mainResources.channels.length > 0 && (
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-slate-400 block">
+                      Chọn nhanh kênh từ {mainResources.guild?.name || 'Server chính'}:
+                    </label>
+                    <select
+                      value={config.allowedChannelId || ''}
+                      onChange={(e) => setConfig(prev => ({ ...prev, allowedChannelId: e.target.value }))}
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-slate-200 text-xs focus:outline-none focus:border-emerald-500 transition-all"
+                    >
+                      <option value="">-- Để trống (chưa giới hạn kênh) --</option>
+                      {mainResources.channels.map(ch => (
+                        <option key={ch.id} value={ch.id}>
+                          #{ch.name}{ch.parentName ? ` (${ch.parentName})` : ''} — {ch.id}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  <label className="text-[11px] text-slate-400 block">Channel ID (có thể để trống):</label>
+                  <div className="relative">
+                    <input
+                      type="text"
+                      value={config.allowedChannelId || ''}
+                      onChange={(e) => setConfig(prev => ({ ...prev, allowedChannelId: e.target.value.trim() }))}
+                      placeholder="Nhập Channel ID trong Server chính..."
+                      className="w-full px-3 py-2 pr-8 bg-slate-900 border border-slate-800 rounded-xl text-slate-200 placeholder-slate-600 text-xs font-mono focus:outline-none focus:border-emerald-500 transition-all"
+                    />
+                    {config.allowedChannelId && (
+                      <button
+                        type="button"
+                        onClick={() => setConfig(prev => ({ ...prev, allowedChannelId: '' }))}
+                        title="Xóa trống Channel ID"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-rose-400 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Khối 2: Role ID */}
+              <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="w-4 h-4 text-indigo-400" strokeWidth={1.75} />
+                    <span className="text-xs font-bold text-white">Giới Hạn Role Hợp Lệ (Role ID)</span>
+                  </div>
+
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={config.roleRestrictionEnabled}
+                    onClick={() => setConfig(prev => ({ ...prev, roleRestrictionEnabled: !prev.roleRestrictionEnabled }))}
+                    className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors cursor-pointer ${
+                      config.roleRestrictionEnabled ? 'bg-indigo-500' : 'bg-slate-700'
+                    }`}
+                    title="Bật/tắt giới hạn Role"
+                  >
+                    <span
+                      className="inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform"
+                      style={{ transform: config.roleRestrictionEnabled ? 'translateX(18px)' : 'translateX(3px)' }}
+                    />
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  {!config.roleRestrictionEnabled ? (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-slate-400 text-[10px] font-semibold">
+                      Đang TẮT
+                    </span>
+                  ) : parseIdList(allowedRolesInput).length > 0 ? (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-500/10 border border-indigo-500/30 text-indigo-300 text-[10px] font-semibold">
+                      <CheckCircle2 className="w-3 h-3" strokeWidth={1.75} />
+                      Đang BẬT • {parseIdList(allowedRolesInput).length} role
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[10px] font-semibold">
+                      <Info className="w-3 h-3" strokeWidth={1.75} />
+                      Đang BẬT • Chưa chọn Role (chưa chặn)
+                    </span>
+                  )}
+                </div>
+
+                {mainResources.roles.length > 0 && (
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-slate-400 block">Chọn nhanh Role hợp lệ (bấm để chọn/bỏ):</label>
+                    <div className="max-h-24 overflow-y-auto flex flex-wrap gap-1.5 p-2 rounded-xl bg-slate-900 border border-slate-800">
+                      {mainResources.roles.filter(r => !r.managed).map(role => {
+                        const selected = parseIdList(allowedRolesInput).includes(role.id);
+                        return (
+                          <button
+                            key={role.id}
+                            type="button"
+                            onClick={() => handleToggleAllowedRole(role.id)}
+                            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] font-medium transition-all cursor-pointer ${
+                              selected
+                                ? 'bg-indigo-500/20 border-indigo-400/50 text-white'
+                                : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                            }`}
+                          >
+                            <span
+                              className="w-2 h-2 rounded-full flex-shrink-0"
+                              style={{ backgroundColor: role.color || '#94a3b8' }}
+                            />
+                            <span>{role.name}</span>
+                            {selected && <Check className="w-3 h-3 text-indigo-300" strokeWidth={2} />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  <label className="text-[11px] text-slate-400 block">
+                    Danh sách Role ID (cách nhau bởi dấu phẩy, có thể để trống):
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={allowedRolesInput}
+                    onChange={(e) => {
+                      setAllowedRolesInput(e.target.value);
+                      setConfig(prev => ({ ...prev, allowedRoleIds: parseIdList(e.target.value) }));
+                    }}
+                    placeholder="Nhập các Role ID được phép dùng bot & xem kênh..."
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-slate-200 placeholder-slate-600 text-xs font-mono focus:outline-none focus:border-indigo-500 transition-all resize-none"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Thanh Đồng Bộ Khóa Quyền Xem & Chat Trên Kênh Discord */}
+            <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/90 flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <p className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                  <Shield className="w-3.5 h-3.5 text-indigo-400" strokeWidth={1.75} />
+                  <span>Đồng Bộ Khóa Quyền Kênh Discord (Chỉ Role hợp lệ xem tin nhắn & chat)</span>
+                </p>
+                <p className="text-[11px] text-slate-400">
+                  Ẩn kênh với <code className="text-slate-300">@everyone</code> và chỉ cấp quyền xem/đọc lịch sử/chat cho các Role hợp lệ + Bot. Yêu cầu Bot có quyền <strong className="text-slate-300">Manage Roles</strong> hoặc <strong className="text-slate-300">Administrator</strong>.
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap flex-shrink-0">
+                <button
+                  type="button"
+                  onClick={handleSyncChannelPermissions}
+                  disabled={permSyncing || !String(config.allowedChannelId || '').trim() || parseIdList(allowedRolesInput).length === 0}
+                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-xs font-semibold border border-amber-500/40 disabled:border-slate-700 transition-all cursor-pointer"
+                >
+                  <Lock className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  <span>{permSyncing ? 'Đang đồng bộ...' : 'Khóa Kênh Theo Role'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleUnlockChannelPermissions}
+                  disabled={permSyncing || !String(config.allowedChannelId || '').trim()}
+                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 text-xs font-medium border border-slate-700 transition-all cursor-pointer"
+                >
+                  <Unlock className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  <span>Mở Khóa Kênh</span>
+                </button>
+              </div>
+            </div>
+
+            {permNotice && (
+              <div
+                className={`flex items-center gap-2 px-3.5 py-2.5 rounded-xl border text-xs ${
+                  permNotice.type === 'success'
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                }`}
+              >
+                {permNotice.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 flex-shrink-0" strokeWidth={1.75} />
+                ) : (
+                  <AlertCircle className="w-4 h-4 flex-shrink-0" strokeWidth={1.75} />
+                )}
+                <span>{permNotice.text}</span>
+              </div>
+            )}
+          </div>
+
           <div className="flex justify-end pt-1">
             <button
               type="submit"
@@ -644,6 +1022,7 @@ export default function GuildsPage() {
                           setConfig(newConfig);
                           try {
                             await api.saveGuildsConfig(newConfig);
+                            fetchMainResources(guild.guildId);
                             setSaveSuccess(true);
                             setTimeout(() => setSaveSuccess(false), 2000);
                           } catch (err) {

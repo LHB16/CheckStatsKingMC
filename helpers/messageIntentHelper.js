@@ -45,7 +45,10 @@ const ADMIN_COMMANDS = [
   'wispbyte',
   'bothost',
   'bh',
-  'thongke'
+  'thongke',
+  'access',
+  'channel',
+  'role'
 ];
 
 /**

@@ -111,6 +111,16 @@ export const api = {
     method: 'POST',
     body: JSON.stringify(configData)
   }),
+  getMainGuildResources: (guildId = '') =>
+    apiFetch(`/api/guilds/main/resources${guildId ? `?guildId=${encodeURIComponent(guildId)}` : ''}`),
+  syncMainChannelPermissions: (payload = {}) => apiFetch('/api/guilds/channel-permissions/sync', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  }),
+  unlockMainChannelPermissions: (payload = {}) => apiFetch('/api/guilds/channel-permissions/unlock', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  }),
 
   // Render Rotation
   getRenderAccounts: () => apiFetch('/api/render/accounts'),

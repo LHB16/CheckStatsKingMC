@@ -524,13 +524,65 @@ async function handleDashboardRequest(req, res, context) {
           whitelistGuildIds: body.whitelistGuildIds,
           blacklistGuildIds: body.blacklistGuildIds,
           allowedGuildId: body.allowedGuildId,
+          channelRestrictionEnabled: body.channelRestrictionEnabled,
+          allowedChannelId: body.allowedChannelId,
+          roleRestrictionEnabled: body.roleRestrictionEnabled,
+          allowedRoleIds: body.allowedRoleIds,
           discordInviteUrl: body.discordInviteUrl,
           serverRestrictionName: body.serverRestrictionName
         });
         return sendJson(res, 200, {
           success: true,
-          message: 'Đã cập nhật cấu hình máy chủ Discord (Whitelist, Blacklist, Membership) và link mời thành công!',
+          message: 'Đã cập nhật cấu hình máy chủ Discord (Kênh, Role, Whitelist, Blacklist, Membership) thành công!',
           data: updated
+        });
+      } catch (err) {
+        return sendJson(res, 400, { success: false, error: err.message });
+      }
+    }
+
+    // GET /api/guilds/main/resources - Lấy danh sách kênh & role của Server chính
+    if (pathname === '/api/guilds/main/resources' && method === 'GET') {
+      try {
+        const guildId = parsedUrl.searchParams.get('guildId') || null;
+        const resources = await configHelper.getMainGuildResources(discordClient, guildId);
+        return sendJson(res, 200, { success: true, data: resources });
+      } catch (err) {
+        return sendJson(res, 500, { success: false, error: err.message });
+      }
+    }
+
+    // POST /api/guilds/channel-permissions/sync - Tự động khóa quyền kênh chỉ cho Role hợp lệ + Bot xem & chat
+    if (pathname === '/api/guilds/channel-permissions/sync' && method === 'POST') {
+      try {
+        const body = await parseJsonBody(req);
+        const result = await configHelper.syncMainChannelPermissions(discordClient, {
+          guildId: body.guildId,
+          channelId: body.channelId,
+          roleIds: body.roleIds
+        });
+        return sendJson(res, 200, {
+          success: true,
+          message: `Đã khóa kênh #${result.channelName} chỉ cho ${result.appliedRoles.length} Role hợp lệ và Bot xem tin nhắn & chat.`,
+          data: result
+        });
+      } catch (err) {
+        return sendJson(res, 400, { success: false, error: err.message });
+      }
+    }
+
+    // POST /api/guilds/channel-permissions/unlock - Mở khóa quyền @everyone của kênh về mặc định server
+    if (pathname === '/api/guilds/channel-permissions/unlock' && method === 'POST') {
+      try {
+        const body = await parseJsonBody(req);
+        const result = await configHelper.unlockMainChannelPermissions(discordClient, {
+          guildId: body.guildId,
+          channelId: body.channelId
+        });
+        return sendJson(res, 200, {
+          success: true,
+          message: `Đã mở khóa quyền @everyone cho kênh #${result.channelName} về mặc định server.`,
+          data: result
         });
       } catch (err) {
         return sendJson(res, 400, { success: false, error: err.message });

@@ -2104,15 +2104,24 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
     await syncDiscordGuilds(client).catch(e => console.warn('[Index] Lỗi đồng bộ guildDelete:', e.message));
   });
 
+  const buildAccessDeniedPayload = (reason, guildId = null) => {
+    if (reason === 'channel') return configHelper.createChannelRestrictionPayload(guildId);
+    if (reason === 'role') return configHelper.createRoleRestrictionPayload(guildId);
+    if (reason === 'membership') return configHelper.createMemberRestrictionPayload();
+    return configHelper.createRestrictionPayload();
+  };
+
   client.on('interactionCreate', async (interaction) => {
     // Chặn nếu là Master Node nhưng không phải Active Leader (Standby)
     if (BOT_ROLE === 'master' && !masterElection.isLeader) {
       return;
     }
 
+    const isAdmin = Boolean(ADMIN_ID && interaction.user.id === ADMIN_ID);
+
     // Chặn Slash Commands khi bảo trì
     if (global.isBotMaintenance && interaction.isChatInputCommand()) {
-       if (!ADMIN_ID || interaction.user.id !== ADMIN_ID) {
+       if (!isAdmin) {
           const barrierEmoji = getCustomEmoji('barrier');
           return interaction.reply({ content: `${barrierEmoji} **Bảo trì:** ${global.maintenanceMessage}`, ephemeral: true });
        }
@@ -2126,6 +2135,23 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
     const isProxyButtonHandled = await handleProxyButtons(interaction, queueDispatcher);
     if (isProxyButtonHandled) return;
 
+    // Kiểm tra giới hạn Kênh / Role / Máy chủ cho các nút tương tác người dùng (Tracker & Phân trang)
+    if (!isAdmin && interaction.isButton()) {
+      const cid = interaction.customId || '';
+      if (cid.startsWith('track_') || cid.startsWith('tracker_') || cid.startsWith('page_')) {
+        const access = await configHelper.evaluateAccess(client, {
+          userId: interaction.user.id,
+          guildId: interaction.guildId || null,
+          channelId: interaction.channelId || null,
+          member: interaction.member || null
+        });
+        if (!access.allowed) {
+          const payload = buildAccessDeniedPayload(access.reason, interaction.guildId);
+          return interaction.reply({ ...payload, ephemeral: true });
+        }
+      }
+    }
+
     // Xử lý nút Theo dõi & Xuất biểu đồ số dư
     const isTrackerHandled = await handleTrackerButtons(interaction);
     if (isTrackerHandled) return;
@@ -2134,24 +2160,17 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
     const isPaginationHandled = await handlePaginationButtons(interaction);
     if (isPaginationHandled) return;
 
-    // Kiểm tra giới hạn máy chủ Discord (Hỗ trợ Whitelist, Blacklist & Membership, ngoại trừ Admin)
-    if (interaction.isChatInputCommand()) {
-      const isAdmin = ADMIN_ID && interaction.user.id === ADMIN_ID;
-      if (!isAdmin) {
-        const mode = configHelper.getRestrictionMode();
-        if (mode === 'membership') {
-          const isMember = await configHelper.isUserInMainGuild(client, interaction.user.id);
-          if (!isMember) {
-            const payload = configHelper.createMemberRestrictionPayload();
-            return interaction.reply({ ...payload, ephemeral: true });
-          }
-        } else {
-          const isAllowed = configHelper.isGuildAllowed(interaction.guildId);
-          if (!isAllowed) {
-            const payload = configHelper.createRestrictionPayload();
-            return interaction.reply({ ...payload, ephemeral: true });
-          }
-        }
+    // Kiểm tra giới hạn Kênh, Role & Máy chủ Discord (ngoại trừ Admin)
+    if (interaction.isChatInputCommand() && !isAdmin) {
+      const access = await configHelper.evaluateAccess(client, {
+        userId: interaction.user.id,
+        guildId: interaction.guildId || null,
+        channelId: interaction.channelId || null,
+        member: interaction.member || null
+      });
+      if (!access.allowed) {
+        const payload = buildAccessDeniedPayload(access.reason, interaction.guildId);
+        return interaction.reply({ ...payload, ephemeral: true });
       }
     }
 
@@ -2159,7 +2178,6 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
     await commandHandler.handleInteraction(interaction);
   });
 
-  // Lắng nghe lệnh qua DM hoặc Kênh chat (Admin)
   // Lắng nghe lệnh qua DM hoặc Kênh chat (Admin & User)
   client.on('messageCreate', async (message) => {
     if (message.author.bot) return;
@@ -2185,35 +2203,36 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       return;
     }
 
-    // KIỂM TRA GIỚI HẠN MÁY CHỦ CHO PHÉP (Chỉ chạy khi tin nhắn thực sự gọi lệnh hợp lệ, ngoại trừ Admin)
+    // KIỂM TRA GIỚI HẠN KÊNH, ROLE & MÁY CHỦ CHO PHÉP (Chỉ chạy khi tin nhắn thực sự gọi lệnh hợp lệ, ngoại trừ Admin)
     if (!isAdmin) {
-      const mode = configHelper.getRestrictionMode();
-
       if (intent.kind === 'ai_disabled_dm') {
-        // Trong DM khi AI đang tắt: chỉ phản hồi thông báo AI tắt nếu người dùng có quyền dùng DM
-        if (mode !== 'membership') return;
-        const isMember = await configHelper.isUserInMainGuild(client, message.author.id);
-        if (!isMember) return;
+        // Trong DM khi AI đang tắt: chỉ phản hồi thông báo AI tắt nếu người dùng vượt qua toàn bộ kiểm tra quyền truy cập
+        const mode = configHelper.getRestrictionMode();
+        if (mode !== 'membership' || configHelper.isChannelRestrictionActive()) return;
+        const access = await configHelper.evaluateAccess(client, {
+          userId: message.author.id,
+          guildId: null,
+          channelId: message.channel?.id || null,
+          member: null
+        });
+        if (!access.allowed) return;
       } else if (intent.isCallingBot) {
-        if (mode === 'membership') {
-          // Chế độ Membership: Cho phép dùng ở mọi server & DM, nhưng bắt buộc người dùng là thành viên Server chính
-          const isMember = await configHelper.isUserInMainGuild(client, message.author.id);
-          if (!isMember) {
-            const payload = configHelper.createMemberRestrictionPayload();
-            return message.reply(payload);
-          }
-        } else {
-          // A. Nếu nhắn tin riêng (DM) nhưng không phải là Master/Admin
-          if (isDirectMessage) {
-            const payload = configHelper.createRestrictionPayload();
-            return message.reply(payload);
-          }
+        const access = await configHelper.evaluateAccess(client, {
+          userId: message.author.id,
+          guildId: message.guild?.id || null,
+          channelId: message.channel?.id || null,
+          member: message.member || null
+        });
 
-          // B. Nếu ở server không được phép (theo Whitelist/Blacklist)
-          if (message.guild && !configHelper.isGuildAllowed(message.guild.id)) {
-            const payload = configHelper.createRestrictionPayload();
-            return message.reply(payload);
+        if (!access.allowed) {
+          // Với giới hạn Kênh (Channel ID) hoặc Role (Role ID): Bot im lặng hoàn toàn với lệnh tiền tố / tin nhắn text
+          if (access.reason === 'channel' || access.reason === 'role') {
+            return;
           }
+          if (access.reason === 'membership') {
+            return message.reply(configHelper.createMemberRestrictionPayload());
+          }
+          return message.reply(configHelper.createRestrictionPayload());
         }
       }
     }
@@ -2354,7 +2373,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
     try {
       if (command === 'help') {
-         await safeSend(message.channel, '**Danh sách lệnh Admin:**\n- `!master [status/switch]`: Xem hoặc chuyển đổi quyền giữa 2 Master (Active / Standby)\n- `!status` hoặc `!workers`: Xem danh sách và trạng thái toàn bộ Workers (Local, Remote Render & Satellite Wispbyte)\n- `!worker <off|on> <stt|tên_worker|all>`: Tắt/Bật kết nối Minecraft Bot vào server (tiến trình Worker vẫn chạy bình thường)\n- `!proxy [list/mode/add/shared/remove/test/rotate/rebalance/help]`: Quản lý Proxy dùng chung hoặc tự phân phối nhiều Proxy cho Workers\n- `!proxy5stars` / `!p5s` / `!admin`: Mở Sticky DM điều khiển Proxy5Stars (số dư, nạp tiền, gia hạn, đổi proxy, đồng bộ)\n- `!bothost [list/add/deploy/remind/delete]`: Quản lý Worker trên Bot-Hosting.net & tự động gửi link nhắc hạn 8h sáng\n- `!wispbyte [list/add/remove/check]`: Quản lý đa tài khoản Wispbyte & tự động truy cập Client Panel 24h/lần\n- `!restart [keep|rename] [stt|tên_worker|all]`: Khởi động lại Bot (mặc định `keep` giữ nguyên tên; dùng `rename` để random tên + mật khẩu mới cho 1 hoặc tất cả Worker)\n- `!mode` hoặc `!render`: Chuyển đổi chế độ hiển thị danh sách (Text / Image)\n- `!toggle off/on [lời nhắn]`: Bật/tắt việc nhận Slash Commands từ user khác.\n- `!ai off/on [lời nhắn]`: Bật/tắt tính năng trò chuyện AI với người dùng.\n- `!tracker off/on` (hoặc `!track off/on`): Tắt/bật toàn bộ tính năng theo dõi số dư (ẩn nút & dừng lịch)\n- `!tracker [trang]`: Xem danh sách và trạng thái theo dõi số dư định kỳ (phân trang)\n- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n- `!tracker check`: Kích hoạt vòng lặp check bal cho các người chơi ngay lập tức\n- `!thongke [cmd|top|user|today|7d|30d|help]`: Xem thống kê lệnh dùng nhiều nhất, số người dùng & bảng xếp hạng người dùng');
+         await safeSend(message.channel, '**Danh sách lệnh Admin:**\n- `!master [status/switch]`: Xem hoặc chuyển đổi quyền giữa 2 Master (Active / Standby)\n- `!status` hoặc `!workers`: Xem danh sách và trạng thái toàn bộ Workers (Local, Remote Render & Satellite Wispbyte)\n- `!worker <off|on> <stt|tên_worker|all>`: Tắt/Bật kết nối Minecraft Bot vào server (tiến trình Worker vẫn chạy bình thường)\n- `!proxy [list/mode/add/shared/remove/test/rotate/rebalance/help]`: Quản lý Proxy dùng chung hoặc tự phân phối nhiều Proxy cho Workers\n- `!proxy5stars` / `!p5s` / `!admin`: Mở Sticky DM điều khiển Proxy5Stars (số dư, nạp tiền, gia hạn, đổi proxy, đồng bộ)\n- `!bothost [list/add/deploy/remind/delete]`: Quản lý Worker trên Bot-Hosting.net & tự động gửi link nhắc hạn 8h sáng\n- `!wispbyte [list/add/remove/check]`: Quản lý đa tài khoản Wispbyte & tự động truy cập Client Panel 24h/lần\n- `!restart [keep|rename] [stt|tên_worker|all]`: Khởi động lại Bot (mặc định `keep` giữ nguyên tên; dùng `rename` để random tên + mật khẩu mới cho 1 hoặc tất cả Worker)\n- `!mode` hoặc `!render`: Chuyển đổi chế độ hiển thị danh sách (Text / Image)\n- `!toggle off/on [lời nhắn]`: Bật/tắt việc nhận Slash Commands từ user khác.\n- `!ai off/on [lời nhắn]`: Bật/tắt tính năng trò chuyện AI với người dùng.\n- `!tracker off/on` (hoặc `!track off/on`): Tắt/bật toàn bộ tính năng theo dõi số dư (ẩn nút & dừng lịch)\n- `!tracker [trang]`: Xem danh sách và trạng thái theo dõi số dư định kỳ (phân trang)\n- `!tracker add <tên>`: Bật theo dõi số dư cho một người chơi\n- `!tracker untrack <tên>`: Hủy theo dõi một người chơi\n- `!tracker check`: Kích hoạt vòng lặp check bal cho các người chơi ngay lập tức\n- `!access` / `!channel` / `!role`: Bật/tắt & cấu hình giới hạn 1 kênh server chính, Role hợp lệ và khóa quyền xem/chat trên kênh Discord\n- `!thongke [cmd|top|user|today|7d|30d|help]`: Xem thống kê lệnh dùng nhiều nhất, số người dùng & bảng xếp hạng người dùng');
       } else if (command === 'proxy' || command === 'proxies') {
          const sub = (args.shift() || 'list').toLowerCase();
          if (sub === 'help') {
@@ -3296,6 +3315,197 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       } else if (command === 'thongke') {
          const reportText = await analyticsHelper.buildDiscordReport(args);
          await safeSend(message.channel, reportText);
+      } else if (command === 'access' || command === 'channel' || command === 'role') {
+         let targetGroup = command; // 'access' | 'channel' | 'role'
+         let subArgs = [...args];
+
+         if (targetGroup === 'access') {
+           const first = (subArgs[0] || '').toLowerCase();
+           if (first === 'channel' || first === 'kenh' || first === 'role' || first === 'roles') {
+             targetGroup = (first === 'role' || first === 'roles') ? 'role' : 'channel';
+             subArgs.shift();
+           }
+         }
+
+         const action = (subArgs[0] || '').toLowerCase();
+
+         const formatAccessOverview = () => {
+           const cfg = configHelper.getGuildRestrictionConfig();
+           const chStatus = !cfg.channelRestrictionEnabled
+             ? '⚪ **TẮT**'
+             : (cfg.allowedChannelId ? '🟢 **BẬT (Đang áp dụng)**' : '🟡 **BẬT (Chưa điền Channel ID — chưa chặn)**');
+           const roleStatus = !cfg.roleRestrictionEnabled
+             ? '⚪ **TẮT**'
+             : (cfg.allowedRoleIds.length > 0 ? `🟢 **BẬT (Đang áp dụng • ${cfg.allowedRoleIds.length} role)**` : '🟡 **BẬT (Chưa có Role ID — chưa chặn)**');
+
+           const chDisplay = cfg.allowedChannelId
+             ? `<#${cfg.allowedChannelId}> (\`${cfg.allowedChannelId}\`)`
+             : '*Để trống*';
+           const roleDisplay = cfg.allowedRoleIds.length > 0
+             ? cfg.allowedRoleIds.map(id => `<@&${id}> (\`${id}\`)`).join(', ')
+             : '*Để trống*';
+
+           return (
+             `🛡️ **CẤU HÌNH GIỚI HẠN KÊNH & ROLE (SERVER CHÍNH)**\n\n` +
+             `• **Server chính:** **${cfg.serverRestrictionName}** (\`${cfg.mainGuildId}\`)\n` +
+             `• **Giới hạn 1 Kênh (Channel ID):** ${chStatus}\n` +
+             `   └ Kênh cho phép: ${chDisplay}\n` +
+             `• **Giới hạn Role (Role ID):** ${roleStatus}\n` +
+             `   └ Role hợp lệ: ${roleDisplay}\n` +
+             `• **Chế độ Server dự phòng (khi không khóa kênh):** \`${cfg.restrictionMode}\`\n\n` +
+             `💡 *Gõ \`!access help\` để xem các lệnh bật/tắt, gán Channel/Role ID và khóa quyền xem/chat trên kênh Discord.*`
+           );
+         };
+
+         const helpText =
+           `📖 **Hướng dẫn quản lý Giới Hạn Kênh & Role:**\n` +
+           `• \`!access\`: Xem cấu hình Kênh & Role hiện tại\n` +
+           `• \`!channel on\` / \`!channel off\`: Bật hoặc tắt giới hạn 1 kênh server chính\n` +
+           `• \`!channel set <#kênh|channel_id>\` / \`!channel clear\`: Đặt hoặc xóa Channel ID\n` +
+           `• \`!role on\` / \`!role off\`: Bật hoặc tắt giới hạn theo Role hợp lệ\n` +
+           `• \`!role set <role1,role2...>\`: Đặt lại toàn bộ danh sách Role ID\n` +
+           `• \`!role add <@role|role_id>\` / \`!role remove <@role|role_id>\` / \`!role clear\`: Thêm, gỡ hoặc xóa hết Role ID\n` +
+           `• \`!access lock\` *(hoặc \`!channel lock\`)*: Tự động khóa quyền kênh trên Discord (ẩn \`@everyone\`, chỉ Role hợp lệ + Bot xem lịch sử và chat được)\n` +
+           `• \`!access unlock\` *(hoặc \`!channel unlock\`)*: Mở khóa lại quyền \`@everyone\` của kênh về mặc định server\n\n` +
+           `ℹ️ *Khi vi phạm giới hạn Kênh/Role: lệnh tiền tố \`?\` sẽ im lặng hoàn toàn; Slash Command \`/\` sẽ trả lời ẩn (\`ephemeral\`).*`;
+
+         if (action === 'help' || action === '?') {
+           return await safeSend(message.channel, helpText);
+         }
+
+         if (action === 'lock' || action === 'sync') {
+           const statusMsg = await safeSend(message.channel, '🔒 Đang đồng bộ khóa quyền kênh trên Discord theo danh sách Role hợp lệ...');
+           try {
+             const res = await configHelper.syncMainChannelPermissions(client);
+             const rolesList = res.appliedRoles.map(r => `<@&${r.id}> (\`${r.name}\`)`).join(', ');
+             let reply =
+               `✅ **Đã khóa quyền kênh thành công!**\n` +
+               `• **Server:** ${res.guildName}\n` +
+               `• **Kênh:** <#${res.channelId}> (\`#${res.channelName}\`)\n` +
+               `• **\`@everyone\`:** Đã ẩn kênh, chặn đọc lịch sử, chặn chat & dùng lệnh\n` +
+               `• **Role được phép xem & chat (${res.appliedRoles.length}):** ${rolesList}`;
+             if (res.missingRoleIds.length > 0) {
+               reply += `\n⚠️ *Role ID không tồn tại trên server (đã bỏ qua):* \`${res.missingRoleIds.join(', ')}\``;
+             }
+             return await statusMsg.edit(reply);
+           } catch (err) {
+             return await statusMsg.edit(`❌ **Không thể khóa quyền kênh:** ${err.message}`);
+           }
+         }
+
+         if (action === 'unlock') {
+           const statusMsg = await safeSend(message.channel, '🔓 Đang khôi phục quyền `@everyone` của kênh về mặc định...');
+           try {
+             const res = await configHelper.unlockMainChannelPermissions(client);
+             return await statusMsg.edit(
+               `✅ **Đã mở khóa quyền kênh <#${res.channelId}> (\`#${res.channelName}\`)** tại **${res.guildName}**!\n` +
+               `• Quyền của \`@everyone\` đã được trả về mặc định của Server.`
+             );
+           } catch (err) {
+             return await statusMsg.edit(`❌ **Không thể mở khóa quyền kênh:** ${err.message}`);
+           }
+         }
+
+         if (targetGroup === 'channel') {
+           if (!action || action === 'status' || action === 'info') {
+             return await safeSend(message.channel, formatAccessOverview());
+           }
+           if (action === 'on' || action === 'bat' || action === 'enable') {
+             const updated = configHelper.updateGuildRestrictionConfig({ channelRestrictionEnabled: true });
+             const warn = updated.allowedChannelId
+               ? `Bot hiện chỉ trả lời trong kênh <#${updated.allowedChannelId}>.`
+               : '⚠️ Hiện Channel ID đang để trống — hãy dùng `!channel set <channel_id>` để bắt đầu áp dụng chặn.';
+             return await safeSend(message.channel, `🟢 Đã **BẬT** giới hạn Channel ID.\n${warn}`);
+           }
+           if (action === 'off' || action === 'tat' || action === 'disable') {
+             configHelper.updateGuildRestrictionConfig({ channelRestrictionEnabled: false });
+             return await safeSend(message.channel, '⚪ Đã **TẮT** giới hạn Channel ID (Bot quay về áp dụng chế độ giới hạn máy chủ).');
+           }
+           if (action === 'clear' || action === 'reset' || action === 'xoa') {
+             configHelper.updateGuildRestrictionConfig({ allowedChannelId: '' });
+             return await safeSend(message.channel, '🗑️ Đã xóa trống **Channel ID** cho phép.');
+           }
+           if (action === 'set' || /^<#\d+>$/.test(subArgs[0]) || /^\d{15,22}$/.test(subArgs[0])) {
+             const rawId = action === 'set' ? (subArgs[1] || '') : subArgs[0];
+             const normalizedId = configHelper.normalizeSnowflake(rawId);
+             if (!normalizedId || !/^\d{15,22}$/.test(normalizedId)) {
+               return await safeSend(message.channel, '⚠️ Channel ID không hợp lệ! Cú pháp: `!channel set <#kênh hoặc channel_id>`');
+             }
+             const updated = configHelper.updateGuildRestrictionConfig({ allowedChannelId: normalizedId });
+             return await safeSend(
+               message.channel,
+               `✅ Đã đặt **Channel ID** thành <#${updated.allowedChannelId}> (\`${updated.allowedChannelId}\`).\n` +
+               `• Trạng thái công tắc Channel ID: ${updated.channelRestrictionEnabled ? '🟢 **Đang BẬT**' : '⚪ **Đang TẮT** *(gõ `!channel on` để kích hoạt)*'}`
+             );
+           }
+           return await safeSend(message.channel, helpText);
+         }
+
+         if (targetGroup === 'role') {
+           if (!action || action === 'status' || action === 'info' || action === 'list') {
+             return await safeSend(message.channel, formatAccessOverview());
+           }
+           if (action === 'on' || action === 'bat' || action === 'enable') {
+             const updated = configHelper.updateGuildRestrictionConfig({ roleRestrictionEnabled: true });
+             const warn = updated.allowedRoleIds.length > 0
+               ? `Đang áp dụng với **${updated.allowedRoleIds.length}** Role hợp lệ.`
+               : '⚠️ Danh sách Role ID hiện đang trống — hãy dùng `!role add <role_id>` hoặc `!role set <id1,id2>` để bắt đầu áp dụng.';
+             return await safeSend(message.channel, `🟢 Đã **BẬT** giới hạn Role ID.\n${warn}`);
+           }
+           if (action === 'off' || action === 'tat' || action === 'disable') {
+             configHelper.updateGuildRestrictionConfig({ roleRestrictionEnabled: false });
+             return await safeSend(message.channel, '⚪ Đã **TẮT** giới hạn Role ID.');
+           }
+           if (action === 'clear' || action === 'reset') {
+             configHelper.updateGuildRestrictionConfig({ allowedRoleIds: [] });
+             return await safeSend(message.channel, '🗑️ Đã xóa toàn bộ danh sách **Role ID** hợp lệ.');
+           }
+           if (action === 'set') {
+             const rawInput = subArgs.slice(1).join(' ').trim();
+             const parsed = configHelper.normalizeIds(rawInput).filter(id => /^\d{15,22}$/.test(id));
+             if (parsed.length === 0) {
+               return await safeSend(message.channel, '⚠️ Vui lòng nhập ít nhất 1 Role ID hợp lệ. VD: `!role set 123456789012345678, 987654321098765432`');
+             }
+             const updated = configHelper.updateGuildRestrictionConfig({ allowedRoleIds: parsed });
+             return await safeSend(
+               message.channel,
+               `✅ Đã cập nhật danh sách **${updated.allowedRoleIds.length}** Role hợp lệ: ${updated.allowedRoleIds.map(id => `<@&${id}>`).join(', ')}\n` +
+               `• Trạng thái công tắc Role ID: ${updated.roleRestrictionEnabled ? '🟢 **Đang BẬT**' : '⚪ **Đang TẮT** *(gõ `!role on` để kích hoạt)*'}`
+             );
+           }
+           if (action === 'add' || action === 'them') {
+             const rawInput = subArgs.slice(1).join(' ').trim();
+             const toAdd = configHelper.normalizeIds(rawInput).filter(id => /^\d{15,22}$/.test(id));
+             if (toAdd.length === 0) {
+               return await safeSend(message.channel, '⚠️ Role ID không hợp lệ! Cú pháp: `!role add <@role hoặc role_id>`');
+             }
+             const existing = configHelper.getAllowedRoleIds();
+             const merged = Array.from(new Set([...existing, ...toAdd]));
+             const updated = configHelper.updateGuildRestrictionConfig({ allowedRoleIds: merged });
+             return await safeSend(
+               message.channel,
+               `✅ Đã thêm Role hợp lệ! Tổng hiện có **${updated.allowedRoleIds.length}** role: ${updated.allowedRoleIds.map(id => `<@&${id}>`).join(', ')}\n` +
+               `• Trạng thái công tắc Role ID: ${updated.roleRestrictionEnabled ? '🟢 **Đang BẬT**' : '⚪ **Đang TẮT** *(gõ `!role on` để kích hoạt)*'}`
+             );
+           }
+           if (action === 'remove' || action === 'del' || action === 'xoa') {
+             const rawInput = subArgs.slice(1).join(' ').trim();
+             const toRemove = new Set(configHelper.normalizeIds(rawInput));
+             if (toRemove.size === 0) {
+               return await safeSend(message.channel, '⚠️ Cú pháp: `!role remove <@role hoặc role_id>`');
+             }
+             const existing = configHelper.getAllowedRoleIds();
+             const remaining = existing.filter(id => !toRemove.has(id));
+             const updated = configHelper.updateGuildRestrictionConfig({ allowedRoleIds: remaining });
+             return await safeSend(
+               message.channel,
+               `🗑️ Đã gỡ Role khỏi danh sách. Còn lại **${updated.allowedRoleIds.length}** role${updated.allowedRoleIds.length > 0 ? `: ${updated.allowedRoleIds.map(id => `<@&${id}>`).join(', ')}` : ' *(trống)*'}.`
+             );
+           }
+           return await safeSend(message.channel, helpText);
+         }
+
+         return await safeSend(message.channel, formatAccessOverview());
       }
     } catch (cmdErr) {
       console.error('[Admin-Debug] Lỗi gửi tin nhắn trả lời:', cmdErr);

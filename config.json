@@ -11,5 +11,9 @@
   "allowedGuildId": "1515285801091731517",
   "discordInviteUrl": "https://discord.gg/apMrvJAPy",
   "serverRestrictionName": "KZ Sì to",
+  "channelRestrictionEnabled": true,
+  "allowedChannelId": "",
+  "roleRestrictionEnabled": false,
+  "allowedRoleIds": [],
   "trackerEnabled": true
 }
