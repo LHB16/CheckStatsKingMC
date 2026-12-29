@@ -246,7 +246,10 @@ module.exports = {
           return newRow;
         });
 
-        if (responseMsg && responseMsg.edit) {
+        const isSlashCommand = typeof interaction.isChatInputCommand === 'function' && interaction.isChatInputCommand();
+        if (isSlashCommand && interaction.editReply) {
+          await interaction.editReply({ components: disabledRows }).catch(() => {});
+        } else if (responseMsg && responseMsg.edit) {
           await responseMsg.edit({ components: disabledRows }).catch(() => {});
         } else if (interaction.editReply) {
           await interaction.editReply({ components: disabledRows }).catch(() => {});

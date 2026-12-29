@@ -119,14 +119,14 @@ async function getEffectiveMasterUrl() {
 }
 
 // Chỉ nạp các module nặng của Master / Discord khi không phải là Worker thuần túy
-let Client, GatewayIntentBits, Partials, ActivityType;
+let Client, GatewayIntentBits, Partials, ActivityType, MessageFlags;
 let QueueDispatcher, CommandHandler, handleReportButtons, sendBanAlert, configHelper;
 let handleAiChatMessage, handleMathMessage, isMathExpression, detectMessageIntent, trackerHelper;
 let handleTrackerButtons, buildTrackerOverviewMessage, handlePaginationButtons, handleProxyButtons;
 let getCustomEmoji, handleDashboardRequest, syncDiscordGuilds, renderManager, wispbyteManager, botHostingManager, masterElection, itemHelper, proxyManager, proxy5stars, analyticsHelper;
 
 if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
-  ({ Client, GatewayIntentBits, Partials, ActivityType } = require('discord.js'));
+  ({ Client, GatewayIntentBits, Partials, ActivityType, MessageFlags } = require('discord.js'));
   QueueDispatcher = require('./queue-dispatcher');
   CommandHandler = require('./handlers/commandHandler');
   ({ handleReportButtons, sendBanAlert } = require('./helpers/reportHelper'));
@@ -2123,7 +2123,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
     if (global.isBotMaintenance && interaction.isChatInputCommand()) {
        if (!isAdmin) {
           const barrierEmoji = getCustomEmoji('barrier');
-          return interaction.reply({ content: `${barrierEmoji} **Bảo trì:** ${global.maintenanceMessage}`, ephemeral: true });
+          return interaction.reply({ content: `${barrierEmoji} **Bảo trì:** ${global.maintenanceMessage}`, flags: MessageFlags.Ephemeral });
        }
     }
 
@@ -2147,7 +2147,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
         });
         if (!access.allowed) {
           const payload = buildAccessDeniedPayload(access.reason, interaction.guildId);
-          return interaction.reply({ ...payload, ephemeral: true });
+          return interaction.reply({ ...payload, flags: MessageFlags.Ephemeral });
         }
       }
     }
@@ -2170,7 +2170,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       });
       if (!access.allowed) {
         const payload = buildAccessDeniedPayload(access.reason, interaction.guildId);
-        return interaction.reply({ ...payload, ephemeral: true });
+        return interaction.reply({ ...payload, flags: MessageFlags.Ephemeral });
       }
     }
 
@@ -2200,6 +2200,11 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
 
     // Bỏ qua hoàn toàn nếu tin nhắn không gọi lệnh hợp lệ của Bot (VD: '?', '???', '? gì vậy', tag @Bot, hoặc ?ai/?chat khi AI đang tắt trong server)
     if (intent.kind === 'none' || intent.kind === 'ai_disabled_ignored') {
+      return;
+    }
+
+    // Khi đang bật giới hạn 1 Kênh (Channel ID đã cấu hình): bỏ qua im lặng toàn bộ lệnh tiền tố '?' trong mọi kênh server (kể cả kênh đúng) để tránh gửi tin nhắn công khai; chỉ giữ Slash Command '/' trả lời riêng tư (ephemeral) và lệnh quản trị '!' của Admin
+    if (!isDirectMessage && intent.isCallingBot && configHelper.isChannelRestrictionActive()) {
       return;
     }
 
@@ -2273,12 +2278,27 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
       // Thông báo lưu ý chuyển đổi khi người dùng vẫn đang gõ '?'
       const tipText = `> 💡 **Lưu ý:** *Nếu lệnh tiền tố \`?${commandName}\` không phản hồi, bạn hãy sử dụng Slash Command (\`/${commandName}\`) nhé!*`;
 
-      const attachTip = (payload) => {
-        if (!showPrefixTip) return payload;
-        if (typeof payload === 'string') {
-          return `${payload}\n${tipText}`;
+      const sanitizePrefixChannelPayload = (payload) => {
+        if (!payload || typeof payload !== 'object') return payload;
+        const clean = { ...payload };
+        delete clean.ephemeral;
+        if (typeof clean.flags === 'number') {
+          clean.flags = clean.flags & ~MessageFlags.Ephemeral;
+          if (clean.flags === 0) delete clean.flags;
+        } else if (Array.isArray(clean.flags)) {
+          clean.flags = clean.flags.filter(f => f !== MessageFlags.Ephemeral);
+          if (clean.flags.length === 0) delete clean.flags;
         }
-        const newPayload = { ...payload };
+        return clean;
+      };
+
+      const attachTip = (payload) => {
+        const safePayload = sanitizePrefixChannelPayload(payload);
+        if (!showPrefixTip) return safePayload;
+        if (typeof safePayload === 'string') {
+          return `${safePayload}\n${tipText}`;
+        }
+        const newPayload = { ...safePayload };
         if (newPayload.content) {
           newPayload.content = `${newPayload.content}\n${tipText}`;
         } else {
@@ -2323,7 +2343,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
         },
         fetchReply: async () => interaction._replyMessage || null,
         followUp: async (data) => {
-          return await message.channel.send(data);
+          return await message.channel.send(sanitizePrefixChannelPayload(data));
         }
       };
 
@@ -3367,7 +3387,7 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
            `• \`!role add <@role|role_id>\` / \`!role remove <@role|role_id>\` / \`!role clear\`: Thêm, gỡ hoặc xóa hết Role ID\n` +
            `• \`!access lock\` *(hoặc \`!channel lock\`)*: Tự động khóa quyền kênh trên Discord (ẩn \`@everyone\`, chỉ Role hợp lệ + Bot xem lịch sử và chat được)\n` +
            `• \`!access unlock\` *(hoặc \`!channel unlock\`)*: Mở khóa lại quyền \`@everyone\` của kênh về mặc định server\n\n` +
-           `ℹ️ *Khi vi phạm giới hạn Kênh/Role: lệnh tiền tố \`?\` sẽ im lặng hoàn toàn; Slash Command \`/\` sẽ trả lời ẩn (\`ephemeral\`).*`;
+           `ℹ️ *Khi bật khóa Kênh (đã điền Channel ID): mọi lệnh tiền tố \`?\` (kể cả trong kênh đúng) đều im lặng hoàn toàn; mọi Slash Command \`/\` trả lời riêng tư (\`ephemeral\` — chỉ người gõ thấy).*`;
 
          if (action === 'help' || action === '?') {
            return await safeSend(message.channel, helpText);

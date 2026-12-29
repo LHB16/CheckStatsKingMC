@@ -579,7 +579,7 @@ export default function GuildsPage() {
                     Giới Hạn 1 Kênh & Role Hợp Lệ (Server Chính)
                   </h4>
                   <p className="text-[11px] text-slate-400">
-                    Bật/tắt độc lập Channel ID và Role ID. Lệnh tiền tố <code className="text-slate-300">?</code> ngoài phạm vi sẽ im lặng hoàn toàn; Slash Command <code className="text-slate-300">/</code> báo ẩn.
+                    Bật/tắt độc lập Channel ID và Role ID. Khi khóa kênh đang áp dụng, lệnh tiền tố <code className="text-slate-300">?</code> sẽ im lặng hoàn toàn (kể cả kênh đúng); mọi Slash Command <code className="text-slate-300">/</code> trả lời riêng tư.
                   </p>
                 </div>
               </div>

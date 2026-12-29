@@ -4,8 +4,43 @@
 
 const fs = require('fs');
 const path = require('path');
-const { REST, Routes, Collection } = require('discord.js');
+const { REST, Routes, Collection, MessageFlags, MessageFlagsBitField, MessagePayload } = require('discord.js');
 const analyticsHelper = require('../helpers/analyticsHelper');
+
+function withEphemeralFlags(options) {
+  if (options instanceof MessagePayload) {
+    return options;
+  }
+  if (typeof options === 'string') {
+    return { content: options, flags: MessageFlags.Ephemeral };
+  }
+  const cloned = { ...(options && typeof options === 'object' ? options : {}) };
+  delete cloned.ephemeral;
+  const flags = new MessageFlagsBitField(cloned.flags);
+  flags.add(MessageFlags.Ephemeral);
+  cloned.flags = flags.bitfield;
+  return cloned;
+}
+
+function attachEphemeralInteractionDefaults(interaction) {
+  if (!interaction || interaction._ephemeralDefaultsAttached) return;
+  interaction._ephemeralDefaultsAttached = true;
+
+  if (typeof interaction.deferReply === 'function') {
+    const rawDeferReply = interaction.deferReply.bind(interaction);
+    interaction.deferReply = (options = {}) => rawDeferReply(withEphemeralFlags(options));
+  }
+
+  if (typeof interaction.reply === 'function') {
+    const rawReply = interaction.reply.bind(interaction);
+    interaction.reply = (options) => rawReply(withEphemeralFlags(options));
+  }
+
+  if (typeof interaction.followUp === 'function') {
+    const rawFollowUp = interaction.followUp.bind(interaction);
+    interaction.followUp = (options) => rawFollowUp(withEphemeralFlags(options));
+  }
+}
 
 class CommandHandler {
   constructor(client, queueDispatcher) {
@@ -100,6 +135,9 @@ class CommandHandler {
   async handleInteraction(interaction) {
     if (!interaction.isChatInputCommand()) return;
 
+    // Mặc định mọi phản hồi Slash Command đều là tin nhắn riêng tư (chỉ người gõ lệnh nhìn thấy)
+    attachEphemeralInteractionDefaults(interaction);
+
     const command = this.client.commands.get(interaction.commandName);
     if (!command) {
       console.error(`[CommandHandler] Không tìm thấy handler xử lý cho lệnh /${interaction.commandName}`);
@@ -109,7 +147,7 @@ class CommandHandler {
     const userId = interaction.user.id;
     const spamCheck = this.checkSpam(userId);
     if (spamCheck.isSpam) {
-      return interaction.reply({ content: spamCheck.message, ephemeral: true });
+      return interaction.reply({ content: spamCheck.message, flags: MessageFlags.Ephemeral });
     }
 
     let execSuccess = true;
@@ -126,7 +164,7 @@ class CommandHandler {
       console.error(`[CommandHandler] Lỗi khi thực thi lệnh /${interaction.commandName}:`, error);
       const replyPayload = {
         content: `❌ Đã xảy ra lỗi hệ thống khi thực hiện lệnh: \`${error.message}\``,
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       };
 
       if (interaction.replied || interaction.deferred) {
