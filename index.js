@@ -119,14 +119,14 @@ async function getEffectiveMasterUrl() {
 }
 
 // Chỉ nạp các module nặng của Master / Discord khi không phải là Worker thuần túy
-let Client, GatewayIntentBits, Partials, ActivityType, MessageFlags;
+let Client, GatewayIntentBits, Partials, ActivityType, MessageFlags, Status;
 let QueueDispatcher, CommandHandler, handleReportButtons, sendBanAlert, configHelper;
 let handleAiChatMessage, handleMathMessage, isMathExpression, detectMessageIntent, trackerHelper;
 let handleTrackerButtons, buildTrackerOverviewMessage, handlePaginationButtons, handleProxyButtons;
 let getCustomEmoji, handleDashboardRequest, syncDiscordGuilds, renderManager, wispbyteManager, botHostingManager, masterElection, itemHelper, proxyManager, proxy5stars, analyticsHelper, banHelper;
 
 if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
-  ({ Client, GatewayIntentBits, Partials, ActivityType, MessageFlags } = require('discord.js'));
+  ({ Client, GatewayIntentBits, Partials, ActivityType, MessageFlags, Status } = require('discord.js'));
   QueueDispatcher = require('./queue-dispatcher');
   CommandHandler = require('./handlers/commandHandler');
   ({ handleReportButtons, sendBanAlert } = require('./helpers/reportHelper'));
@@ -1948,7 +1948,8 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
   // Cơ chế tự động fallback nếu Discord thu hồi MessageContent Intent (lỗi Gateway 4014)
   const rawLogin = client.login.bind(client);
   let lastLoginToken = DISCORD_TOKEN;
-  let isRecoveringDisallowedIntent = false;
+  let recoveryPromise = null;
+  let activeLoginCount = 0;
 
   const isDisallowedIntentError = (err) => {
     if (!err) return false;
@@ -1957,37 +1958,75 @@ if (BOT_ROLE === 'master' || BOT_ROLE === 'standalone') {
     return /disallowed intent|4014/i.test(msg);
   };
 
+  const resetClientWebSocketForRelogin = async () => {
+    const wsManager = client.ws;
+    if (!wsManager) return;
+    const oldWs = wsManager._ws;
+    await wsManager.destroy().catch(() => {});
+    if (oldWs && typeof oldWs.removeAllListeners === 'function') {
+      oldWs.removeAllListeners();
+      // Ngăn unhandled 'error' event nếu socket cũ còn bắn sự kiện muộn sau khi hủy
+      oldWs.on('error', () => {});
+    }
+    // discord.js WebSocketManager#destroy() không gán _ws = null và giữ destroyed = true,
+    // khiến lần login() sau tái sử dụng _ws cũ (vẫn còn bitfield MessageContent) và kẹt isReady() === false.
+    wsManager._ws = null;
+    wsManager.destroyed = false;
+    wsManager.status = Status.Idle;
+    wsManager.gateway = null;
+    wsManager.totalShards = undefined;
+    wsManager.shards?.clear();
+    if (Array.isArray(wsManager.packetQueue)) {
+      wsManager.packetQueue.length = 0;
+    }
+    client.readyTimestamp = null;
+  };
+
   const fallbackWithoutMessageContent = async (tokenToUse, source) => {
-    if (isRecoveringDisallowedIntent) return null;
+    if (recoveryPromise) return recoveryPromise;
     if (!client.options.intents?.has(GatewayIntentBits.MessageContent)) return null;
-    isRecoveringDisallowedIntent = true;
-    try {
+
+    recoveryPromise = (async () => {
       console.warn(
         `[Discord-Client] ⚠️ Phát hiện lỗi 4014 / Disallowed Intents (${source}). ` +
-        'Tự động gỡ MessageContent Intent và đăng nhập lại (Slash Commands + DM vẫn hoạt động)...'
+        'Tự động gỡ MessageContent Intent, reset WebSocketManager và đăng nhập lại (Slash Commands + DM vẫn hoạt động)...'
       );
       client.options.intents = client.options.intents.remove(GatewayIntentBits.MessageContent);
-      await client.destroy().catch(() => {});
+      await resetClientWebSocketForRelogin();
       return await rawLogin(tokenToUse || lastLoginToken || DISCORD_TOKEN);
+    })();
+
+    try {
+      return await recoveryPromise;
     } finally {
-      isRecoveringDisallowedIntent = false;
+      recoveryPromise = null;
     }
   };
 
   client.login = async (token = DISCORD_TOKEN) => {
     if (token) lastLoginToken = token;
+    activeLoginCount++;
     try {
       return await rawLogin(token);
     } catch (err) {
-      if (isDisallowedIntentError(err) && client.options.intents?.has(GatewayIntentBits.MessageContent)) {
-        return await fallbackWithoutMessageContent(token, 'login');
+      if (isDisallowedIntentError(err)) {
+        if (recoveryPromise) return await recoveryPromise;
+        if (client.options.intents?.has(GatewayIntentBits.MessageContent)) {
+          return await fallbackWithoutMessageContent(token, 'login');
+        }
       }
       throw err;
+    } finally {
+      activeLoginCount = Math.max(0, activeLoginCount - 1);
     }
   };
 
   client.on('shardDisconnect', (event, shardId) => {
-    if (event?.code === 4014 && client.options.intents?.has(GatewayIntentBits.MessageContent)) {
+    if (event?.code !== 4014) return;
+    // Khi đang trong client.login(), để nhánh catch của client.login xử lý fallback
+    // nhằm tránh race condition với Client#login -> this.destroy().
+    if (activeLoginCount > 0) return;
+    if (client.options.intents?.has(GatewayIntentBits.MessageContent)) {
       fallbackWithoutMessageContent(lastLoginToken, `shardDisconnect #${shardId}`).catch((err) => {
         console.error('[Discord-Client] ❌ Lỗi khi tự động đăng nhập lại sau 4014:', err?.message || err);
       });
