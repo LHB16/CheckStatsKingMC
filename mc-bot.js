@@ -2391,7 +2391,13 @@ class PersistentBot extends EventEmitter {
       return await skinHelper.saveSkin(cleanName, tabSkin.url, tabSkin.model);
     }
 
-    // 3. Nếu chưa có và bot đang rảnh + online -> Mở ngầm /tpa để lấy skin từ GUI
+    // 3. Mặc định TẮT auto-fetch Skin ngầm qua /tpa để tránh bắn 2 lệnh sát nhau (/tpa + /stats) gây bị ban.
+    // Chỉ bật lại khi cấu hình ENABLE_TPA_SKIN_FETCH=true.
+    if (process.env.ENABLE_TPA_SKIN_FETCH !== 'true') {
+      return null;
+    }
+
+    // Nếu chưa có và bot đang rảnh + online -> Mở ngầm /tpa để lấy skin từ GUI
     if (!this.bot || !this.isBotOnline || !this.isReady || this.targetPlayer) {
       return null;
     }
